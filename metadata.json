@@ -1,0 +1,6 @@
+{
+  "name": "SnowBoard-M1",
+  "description": "Virtual ARM64-inspired SoC mainboard emulator and hardware inspector for Snowstrom OS and Be:Comm.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

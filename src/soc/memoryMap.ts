@@ -1,0 +1,430 @@
+/**
+ * SnowBoard-M1 Physical Memory Map & Hardware Definitions
+ * Pure TypeScript — zero external emulator dependencies.
+ */
+
+export const RAM_BASE = 0x0000_0000;
+export const RAM_SIZE = 0x0400_0000; // 64 MiB (0x0000_0000 ~ 0x03FF_FFFF)
+export const RAM_END = RAM_BASE + RAM_SIZE - 1;
+
+// Conventional RAM layout used by BootROM
+export const BOOT_VECTOR_ADDR = 0x0000_0000;
+export const BOOT_DATA_ADDR = 0x0000_0800;
+export const RAM_TEST_ADDR = 0x0001_0000;
+export const UFS_DMA_TX_ADDR = 0x0002_0000; // 512B POST write scratch buffer
+export const UFS_DMA_RX_ADDR = 0x0002_0400; // 512B POST read-back scratch buffer
+export const DISPLAY_FB_ADDR = 0x0200_0000;
+export const DISPLAY_DEFAULT_WIDTH = 144;
+export const DISPLAY_DEFAULT_HEIGHT = 256;
+export const STACK_TOP_ADDR = 0x03ff_fff0;
+
+// Linux ARM64 Boot Protocol & Flattened Device Tree (DTB) layout
+export const SMP_CORE_COUNT = 4;
+export const KERNEL_LOAD_ADDR = 0x0008_0000; // Standard ARM64 TEXT_OFFSET
+export const DTB_LOAD_ADDR = 0x01f0_0000; // 1 MiB reserved cleanly below framebuffer
+export const DTB_MAX_SIZE = 0x0010_0000;
+export const FDT_MAGIC = 0xd00dfeed;
+export const LINUX_ARM64_IMAGE_MAGIC = 0x644d5241; // "ARM\x64" at offset 0x38
+
+// ARM PSCI v1.1 Function IDs (SMC32 / SMC64)
+export const PSCI_VERSION_1_1 = 0x0001_0001;
+export const PSCI_FN = {
+  VERSION: 0x8400_0000,
+  CPU_SUSPEND_32: 0x8400_0001,
+  CPU_OFF: 0x8400_0002,
+  CPU_ON_32: 0x8400_0003,
+  AFFINITY_INFO_32: 0x8400_0004,
+  SYSTEM_OFF: 0x8400_0008,
+  SYSTEM_RESET: 0x8400_0009,
+  PSCI_FEATURES: 0x8400_000a,
+  CPU_SUSPEND_64: 0xc400_0001,
+  CPU_ON_64: 0xc400_0003,
+  AFFINITY_INFO_64: 0xc400_0004,
+} as const;
+
+export const PSCI_RET = {
+  SUCCESS: 0,
+  NOT_SUPPORTED: -1,
+  INVALID_PARAMETERS: -2,
+  DENIED: -3,
+  ALREADY_ON: -4,
+  ON_PENDING: -5,
+  INTERNAL_FAILURE: -6,
+  NOT_PRESENT: -7,
+  DISABLED: -8,
+  INVALID_ADDRESS: -9,
+} as const;
+
+export const PSCI_AFFINITY = {
+  ON: 0,
+  OFF: 1,
+  ON_PENDING: 2,
+} as const;
+
+// MMIO Peripheral Windows (non-overlapping apertures)
+export const PMIC_BASE = 0x1000_0000;
+export const PMIC_SIZE = 0x0000_0800; // 0x1000_0000 ~ 0x1000_07FF
+
+export const GIC_BASE = 0x1000_0800;
+export const GIC_SIZE = 0x0000_0400; // 0x1000_0800 ~ 0x1000_0BFF
+
+export const TIMER_BASE = 0x1000_0c00;
+export const TIMER_SIZE = 0x0000_0400; // 0x1000_0C00 ~ 0x1000_0FFF
+
+export const UART0_BASE = 0x1000_1000;
+export const UART0_SIZE = 0x0000_1000; // 0x1000_1000 ~ 0x1000_1FFF
+
+export const DISPLAY_BASE = 0x1000_2000;
+export const DISPLAY_SIZE = 0x0000_1000; // 0x1000_2000 ~ 0x1000_2FFF
+
+export const TOUCH_BASE = 0x1000_3000;
+export const TOUCH_SIZE = 0x0000_1000; // 0x1000_3000 ~ 0x1000_3FFF
+
+// OS Survival & Acceleration Subsystem (0x1000_4000 ~ 0x1000_4FFF)
+export const RTC_BASE = 0x1000_4000;
+export const RTC_SIZE = 0x0000_0400; // 0x1000_4000 ~ 0x1000_43FF
+
+export const WDT_BASE = 0x1000_4400;
+export const WDT_SIZE = 0x0000_0400; // 0x1000_4400 ~ 0x1000_47FF
+
+export const GPU2D_BASE = 0x1000_4800;
+export const GPU2D_SIZE = 0x0000_0400; // 0x1000_4800 ~ 0x1000_4BFF
+
+export const BATTERY_BASE = 0x1000_4c00;
+export const BATTERY_SIZE = 0x0000_0400; // 0x1000_4C00 ~ 0x1000_4FFF
+
+export const STORAGE_BASE = 0x1000_5000;
+export const STORAGE_SIZE = 0x0000_1000; // 0x1000_5000 ~ 0x1000_5FFF
+
+// Unimplemented hardware blocks (strict hardware isolation -> BUS_FAULT / 0xFFFFFFFF)
+export const BASEBAND_BASE = 0x1000_6000;
+export const BASEBAND_SIZE = 0x0000_1000; // 0x1000_6000 ~ 0x1000_6FFF
+
+export const ESIM_BASE = 0x1000_7000;
+export const ESIM_SIZE = 0x0000_1000; // 0x1000_7000 ~ 0x1000_7FFF
+
+export const WIFI_BASE = 0x1000_8000;
+export const WIFI_SIZE = 0x0000_1000; // 0x1000_8000 ~ 0x1000_8FFF
+
+export const AUDIO_BASE = 0x1000_9000;
+export const AUDIO_SIZE = 0x0000_1000; // 0x1000_9000 ~ 0x1000_9FFF
+
+export const SENSOR_BASE = 0x1000_a000;
+export const SENSOR_SIZE = 0x0000_1000; // 0x1000_A000 ~ 0x1000_AFFF
+
+// GIC IRQ Routing Table
+export const IRQ_ID = {
+  TIMER: 1,
+  UART0: 2,
+  TOUCH: 3,
+  STORAGE: 4,
+  BASEBAND: 5,
+  VSYNC: 6,
+} as const;
+
+export const GIC_SPURIOUS_IRQ = 1023;
+
+// PMIC Register Offsets (0x1000_0000)
+export const PMIC_REG = {
+  BOARD_ID: 0x00, // R: 0x534D3101 ("SM1\x01")
+  PWR_STAT: 0x04, // R/W: bit0=POWER_ON, bit1=PLL_LOCKED, bit2=VDD_CORE_OK
+  CLK_DIV: 0x08, // R/W: clock divider
+  RESET_CTL: 0x0c, // W: write 0x52535431 ("RST1") for hard reset
+  UPTIME_LO: 0x10, // R: low 32 bits of cycle counter
+  UPTIME_HI: 0x14, // R: high 32 bits of cycle counter
+  FAULT_CNT: 0x18, // R: cumulative bus faults latched by bus fabric
+  RAIL_MV: 0x1c, // R: nominal core rail millivolts (1100mV)
+} as const;
+
+// GICv2-inspired Register Offsets (0x1000_0800, within 0x400 aperture)
+export const GIC_REG = {
+  GICD_CTLR: 0x000, // R/W: bit0=ENABLE distributor
+  GICD_TYPER: 0x004, // R: supported IRQ count
+  GICD_ISENABLER0: 0x100, // R/W: write-1-to-set IRQ enable mask
+  GICD_ICENABLER0: 0x180, // R/W: write-1-to-clear IRQ enable mask
+  GICD_ISPENDR0: 0x200, // R/W: write-1-to-set pending IRQ mask
+  GICD_ICPENDR0: 0x280, // R/W: write-1-to-clear pending IRQ mask
+  GICD_ISACTIVER0: 0x2c0, // R: active IRQ mask
+  GICC_CTLR: 0x300, // R/W: bit0=ENABLE CPU interface
+  GICC_IAR: 0x30c, // R: acknowledge highest-priority pending+enabled IRQ
+  GICC_EOIR: 0x310, // W: end-of-interrupt
+  GICC_HPPIR: 0x318, // R: peek highest-priority pending+enabled IRQ
+} as const;
+
+// System Timer Register Offsets (0x1000_0C00)
+export const TIMER_REG = {
+  ID: 0x00, // R: 0x54494D31 ("TIM1")
+  CTRL: 0x04, // R/W: bit0=ENABLE, bit1=PERIODIC, bit2=IRQ_ENABLE
+  LOAD: 0x08, // R/W: reload value in ticks
+  VALUE: 0x0c, // R: current countdown value
+  COUNTER_LO: 0x10, // R: monotonic 64-bit counter low 32 bits
+  COUNTER_HI: 0x14, // R: monotonic 64-bit counter high 32 bits
+  INT_STATUS: 0x18, // R: bit0=timer expired interrupt pending
+  INT_CLEAR: 0x1c, // W: write 1 to clear timer interrupt
+  TICK_HZ: 0x20, // R: nominal tick frequency
+} as const;
+
+// UART0 PL011-inspired Register Offsets (0x1000_1000)
+export const UART0_REG = {
+  DR: 0x00, // Data Register (W=TX byte, R=RX byte)
+  RSR: 0x04, // Receive Status / Error Clear Register
+  FR: 0x18, // Flag Register (bit4=RXFE, bit5=TXFF, bit6=RXFF, bit7=TXFE)
+  IBRD: 0x24, // Integer Baud Rate Divisor
+  FBRD: 0x28, // Fractional Baud Rate Divisor
+  LCR_H: 0x2c, // Line Control Register
+  CR: 0x30, // Control Register (bit0=UARTEN, bit8=TXE, bit9=RXE)
+  IMSC: 0x38, // Interrupt Mask Set/Clear (bit4=RXIM)
+  MIS: 0x40, // Masked Interrupt Status
+  ICR: 0x44, // Interrupt Clear Register
+} as const;
+
+export const UART_FR_BUSY = 1 << 3;
+export const UART_FR_RXFE = 1 << 4;
+export const UART_FR_TXFF = 1 << 5;
+export const UART_FR_RXFF = 1 << 6;
+export const UART_FR_TXFE = 1 << 7;
+export const UART_INT_RX = 1 << 4;
+
+// Display Controller Register Offsets (0x1000_2000)
+export const DISP_REG = {
+  ID: 0x00, // R: 0x44535031 ("DSP1")
+  CTRL: 0x04, // R/W: bit0=ENABLE, bit1=VSYNC_IRQ_ENABLE
+  WIDTH: 0x08, // R (read-only): horizontal panel pixels
+  HEIGHT: 0x0c, // R (read-only): vertical panel pixels
+  STRIDE: 0x10, // R (read-only): bytes per scanline (width * 4)
+  FB_ADDR: 0x14, // R/W: active front framebuffer physical RAM address
+  CMD: 0x18, // W: 1 = flush framebuffer, 2 = swap front/back buffer & flush
+  STATUS: 0x1c, // R: bit0=ONLINE, bit1=DIRTY
+  FRAMES: 0x20, // R: total flushed frames
+  BACK_FB_ADDR: 0x24, // R/W: optional back buffer physical RAM address
+  VSYNC_INT_STATUS: 0x28, // R: bit0 = VSync pending
+  VSYNC_INT_CLEAR: 0x2c, // W: write 1 to clear VSync IRQ
+} as const;
+
+// Touchscreen Controller Register Offsets (0x1000_3000)
+export const TOUCH_REG = {
+  ID: 0x00, // R: 0x54434831 ("TCH1")
+  CTRL: 0x04, // R/W: bit0=ENABLE, bit1=IRQ_ENABLE
+  X: 0x08, // R: horizontal touch coordinate
+  Y: 0x0c, // R: vertical touch coordinate
+  STATE: 0x10, // R: 0=UP, 1=DOWN, 2=MOVE
+  EVENT_CNT: 0x14, // R: total latched touch events
+  INT_STATUS: 0x18, // R: bit0=touch event IRQ pending
+  INT_CLEAR: 0x1c, // W: write 1 to clear touch IRQ
+} as const;
+
+export const TOUCH_STATE = {
+  UP: 0,
+  DOWN: 1,
+  MOVE: 2,
+} as const;
+
+// RTC Register Offsets (0x1000_4000)
+export const RTC_REG = {
+  ID: 0x00, // R: 0x52544331 ("RTC1")
+  EPOCH_LO: 0x04, // R: Unix epoch seconds low 32 bits
+  EPOCH_HI: 0x08, // R: Unix epoch seconds high 32 bits
+  MS: 0x0c, // R: milliseconds within current second (0..999)
+  UTC_DATE: 0x10, // R: (year << 16) | (month << 8) | day
+  UTC_TIME: 0x14, // R: (hour << 16) | (min << 8) | sec
+} as const;
+
+// Watchdog Timer Register Offsets (0x1000_4400)
+export const WDT_REG = {
+  ID: 0x00, // R: 0x57445431 ("WDT1")
+  CTRL: 0x04, // R/W: bit0=ENABLE
+  TIMEOUT: 0x08, // R/W: countdown cycles before hard reset
+  COUNT: 0x0c, // R: remaining cycles
+  KICK: 0x10, // W: write 0x57445431 to reload countdown
+  EXPIRED_CNT: 0x14, // R: cumulative watchdog reset count
+} as const;
+
+export const WDT_KICK_MAGIC = 0x57445431; // "WDT1"
+
+// 2D Blitter / Compositor Register Offsets (0x1000_4800)
+export const GPU2D_REG = {
+  ID: 0x00, // R: 0x47324431 ("G2D1")
+  STATUS: 0x04, // R: bit0=READY, bit1=ERROR
+  FB_ADDR: 0x08, // R/W: destination framebuffer physical RAM address
+  FB_WIDTH: 0x0c, // R/W: destination width in pixels
+  FB_HEIGHT: 0x10, // R/W: destination height in pixels
+  DST_X: 0x14, // R/W: destination X
+  DST_Y: 0x18, // R/W: destination Y
+  RECT_W: 0x1c, // R/W: rectangle width
+  RECT_H: 0x20, // R/W: rectangle height
+  COLOR: 0x24, // R/W: packed RGBA8888 little-endian uint32 (0xAABBGGRR)
+  SRC_ADDR: 0x28, // R/W: source pixel buffer address (for BLIT)
+  SRC_STRIDE: 0x2c, // R/W: source stride in bytes
+  CMD: 0x30, // W: 1=FILL_RECT, 2=BLIT_COPY, 3=ALPHA_FILL_RECT
+  OPS_CNT: 0x34, // R: total completed 2D operations
+} as const;
+
+export const GPU2D_CMD = {
+  FILL_RECT: 1,
+  BLIT_COPY: 2,
+  ALPHA_FILL_RECT: 3,
+} as const;
+
+// Battery / Fuel Gauge Register Offsets (0x1000_4C00)
+export const BATTERY_REG = {
+  ID: 0x00, // R: 0x42415431 ("BAT1")
+  STATUS: 0x04, // R: bit0=PRESENT, bit1=CHARGING, bit2=EXTERNAL_PWR
+  SOC_PCT: 0x08, // R: state-of-charge 0..100 (or 0xFFFFFFFF if unavailable)
+  VOLTAGE_MV: 0x0c, // R: pack voltage in mV
+  TEMP_DECIC: 0x10, // R: temperature in 0.1 C
+} as const;
+
+// UFS Block Storage Controller Register Offsets (0x1000_5000)
+export const STORAGE_REG = {
+  ID: 0x00, // R: 0x55465331 ("UFS1")
+  STATUS: 0x04, // R: bit0=READY, bit1=BUSY, bit2=ERROR, bit3=PERSISTENT
+  SECTOR_SIZE: 0x08, // R: bytes per sector (512)
+  SECTOR_COUNT: 0x0c, // R: total sectors (2048 -> 1 MiB)
+  LBA: 0x10, // R/W: target sector index
+  DMA_ADDR: 0x14, // R/W: physical RAM address for DMA transfer
+  CMD: 0x18, // W: 1=READ, 2=WRITE, 3=FLUSH, 4=IDENTIFY
+  INT_STATUS: 0x1c, // R: bit0=command complete pending
+  INT_CLEAR: 0x20, // W: write 1 to clear storage IRQ
+  LAST_ERR: 0x24, // R: 0=OK, 1=LBA_OOR, 2=DMA_OOR, 3=INVALID_CMD
+  CTRL: 0x28, // R/W: bit0=ENABLE, bit1=IRQ_ENABLE
+} as const;
+
+export const STORAGE_CMD = {
+  READ: 1,
+  WRITE: 2,
+  FLUSH: 3,
+  IDENTIFY: 4,
+} as const;
+
+export const STORAGE_SECTOR_SIZE = 512;
+export const STORAGE_SECTOR_COUNT = 2048; // 1 MiB virtual UFS volume
+
+export type DeviceId =
+  | 'ram'
+  | 'pmic'
+  | 'gic'
+  | 'timer'
+  | 'uart0'
+  | 'display'
+  | 'touch'
+  | 'rtc'
+  | 'wdt'
+  | 'gpu2d'
+  | 'battery'
+  | 'storage'
+  | 'baseband'
+  | 'esim'
+  | 'wifi'
+  | 'audio'
+  | 'sensor';
+
+export type DeviceState = 'ONLINE' | 'OFFLINE' | 'NOT_IMPLEMENTED';
+
+export enum BusFaultCode {
+  NONE = 0,
+  UNMAPPED_ADDRESS = 1,
+  DEV_NOT_IMPLEMENTED = 2,
+  ALIGNMENT_FAULT = 3,
+  READ_ONLY = 4,
+  WRITE_ONLY = 5,
+  OUT_OF_RANGE = 6,
+  HW_NO_SIM_IMSI = 7,
+  MODEM_OFFLINE = 8,
+  MMU_TRANSLATION_FAULT = 9,
+  MMU_PERMISSION_FAULT = 10,
+}
+
+export interface BusFault {
+  code: BusFaultCode;
+  codeName: string;
+  address: number;
+  width: 1 | 4 | 8;
+  kind: 'READ' | 'WRITE' | 'FETCH';
+  deviceId: DeviceId | 'unmapped';
+  message: string;
+  cycle: number;
+  timestampMs: number;
+}
+
+export interface BusTraceEntry {
+  id: number;
+  cycle: number;
+  kind: 'READ' | 'WRITE' | 'FETCH';
+  width: 1 | 4 | 8;
+  address: number;
+  value: number;
+  deviceId: DeviceId | 'unmapped';
+  faultCode: BusFaultCode;
+  note: string;
+}
+
+export interface DeviceSnapshot {
+  id: DeviceId;
+  name: string;
+  subsystem: string;
+  base: number;
+  end: number;
+  size: number;
+  state: DeviceState;
+  implemented: boolean;
+  readCount: number;
+  writeCount: number;
+  faultCount: number;
+  lastAccessAddr: number | null;
+  lastFaultMsg: string | null;
+  detail: string;
+}
+
+export const BOARD_ID_VALUE = 0x534d3101; // "SM1\x01"
+export const TIMER_ID_VALUE = 0x54494d31; // "TIM1"
+export const DISPLAY_ID_VALUE = 0x44535031; // "DSP1"
+export const TOUCH_ID_VALUE = 0x54434831; // "TCH1"
+export const RTC_ID_VALUE = 0x52544331; // "RTC1"
+export const WDT_ID_VALUE = 0x57445431; // "WDT1"
+export const GPU2D_ID_VALUE = 0x47324431; // "G2D1"
+export const BATTERY_ID_VALUE = 0x42415431; // "BAT1"
+export const STORAGE_ID_VALUE = 0x55465331; // "UFS1"
+export const PMIC_RESET_MAGIC = 0x52535431; // "RST1"
+export const BUS_FAULT_RETURN_32 = 0xffffffff;
+
+export function formatHex(value: number, digits = 8): string {
+  const unsigned = value >>> 0;
+  return `0x${unsigned.toString(16).toUpperCase().padStart(digits, '0')}`;
+}
+
+export function formatHex64(value: bigint): string {
+  const masked = value & 0xffff_ffff_ffff_ffffn;
+  return `0x${masked.toString(16).toUpperCase().padStart(16, '0')}`;
+}
+
+export function formatAddrGrouped(value: number): string {
+  const hex = (value >>> 0).toString(16).toUpperCase().padStart(8, '0');
+  return `0x${hex.slice(0, 4)}_${hex.slice(4)}`;
+}
+
+export function faultCodeLabel(code: BusFaultCode): string {
+  switch (code) {
+    case BusFaultCode.NONE:
+      return 'OK';
+    case BusFaultCode.UNMAPPED_ADDRESS:
+      return 'UNMAPPED_ADDR';
+    case BusFaultCode.DEV_NOT_IMPLEMENTED:
+      return 'DEV_NOT_IMPLEMENTED';
+    case BusFaultCode.ALIGNMENT_FAULT:
+      return 'ALIGNMENT_FAULT';
+    case BusFaultCode.READ_ONLY:
+      return 'READ_ONLY_REG';
+    case BusFaultCode.WRITE_ONLY:
+      return 'WRITE_ONLY_REG';
+    case BusFaultCode.OUT_OF_RANGE:
+      return 'OUT_OF_RANGE';
+    case BusFaultCode.HW_NO_SIM_IMSI:
+      return 'NO_SIM_IMSI';
+    case BusFaultCode.MODEM_OFFLINE:
+      return 'MODEM_OFFLINE';
+    case BusFaultCode.MMU_TRANSLATION_FAULT:
+      return 'MMU_TRANSLATION_FAULT';
+    case BusFaultCode.MMU_PERMISSION_FAULT:
+      return 'MMU_PERMISSION_FAULT';
+  }
+}

@@ -1,0 +1,109 @@
+# plan.md — SnowBoard-M1 & Snowstrom OS 개발 로드맵
+
+> 현재 완성된 하드웨어 POST 보드를 **진짜 멀티태스킹 모바일 OS(Snowstrom OS) + 가상 통신사(Be:Comm)**가 구동되는 플랫폼으로 끌어올리기 위한 단계별 실행 계획입니다.
+
+---
+
+## Phase 0 — 핵심 하드웨어 코어 & POST (완료 ✅)
+- [x] 순수 TS SoC 코어(RAM 64MiB, CPU, SystemBus, PMIC, UART0)
+- [x] GIC(`0x1000_0800`), System Timer(`0x1000_0C00`), 읽기 전용 Display(`0x1000_2000`), Touchscreen(`0x1000_3000`), UFS Storage + IndexedDB(`0x1000_5000`)
+- [x] 미구현 5개 주변장치(`0x1000_6000`~`0x1000_A000`) 엄격한 `BUS_FAULT` 격리
+- [x] BootROM POST 및 GIC `WFI` 인터럽트 루프 (터치 `IRQ 3`, UART `IRQ 2`)
+- [x] 단위 테스트 8/8 통과 및 브라우저 콘솔 에러 0건 검증
+
+---
+
+## Phase 1 — 선점형 CPU 코어 & 필수 ISA 확장 (완료 ✅)
+**목표:** 진짜 타이머 선점형 스케줄러와 C 수준 커널 루틴을 돌릴 수 있는 CPU 완성.
+
+1. **ARMv8-A 예외 벡터 진입 & 복귀 (`cpu.ts`, `isa.ts`)**
+   - [x] `VBAR_EL1`(2KB 정렬), `ELR_EL1`, `SPSR_EL1`(`NZCV`/`DAIF`/`M`), `SP_EL0`/`SP_EL1` 뱅크드 스택 포인터 추가.
+   - [x] `ERET`, `MSR DAIFClr/Set` 구현.
+   - [x] 비동기 GIC IRQ가 `I` 마스크 해제 시 현재 명령 경계에서 `VBAR_EL1 + 0x280`(또는 EL0에서 `0x480`)으로 실제 점프하도록 변경.
+   - [x] Synchronous Abort(`SVC`, MMU Fault)도 `VBAR_EL1 + 0x200`/`0x400`으로 트랩.
+2. **필수 명령어(ISA) 추가 (`isa.ts`, `cpu.ts`)**
+   - [x] 산술/비트: `MADD`/`MUL`, `UDIV`, `LSLV`/`LSRV`/`ASRV`.
+   - [x] 메모리: `LDP`/`STP` (post/offset/pre-index), `LDR`/`STR` 레지스터 오프셋(`[Xn, Xm]`).
+   - [x] 제어: `BR Xn`, `BLR Xn`, `CBZ`/`CBNZ`.
+3. **완료 기준 (Exit Criteria)**
+   - [x] 두 개의 무한 루프 태스크가 타이머 `IRQ 1`에 의해 선점 교대 실행되며, 각자의 레지스터/스택 값이 손상되지 않음을 `node:test`로 입증.
+
+---
+
+## Phase 2 — 권한 분리(EL0/EL1) & 메모리 보호(MMU) (완료 ✅)
+**목표:** 사용자 앱이 커널/MMIO를 무단 접근하면 실제 Permission/Translation Fault로 차단.
+
+1. **2~3단계 4KB 페이지 테이블 MMU 구현**
+   - [x] `TTBR0_EL1`, `TTBR1_EL1`, `TCR_EL1`, `MAIR_EL1`, `SCTLR_EL1` (`M` 비트).
+   - [x] `0b00`(Invalid), `0b01`(Block), `0b11`(Table/Page) 정확한 인코딩 준수.
+   - [x] `AP[2:1]`(EL0/EL1 R/W), `UXN`/`PXN` 검사 → 위반 시 `ESR_EL1`/`FAR_EL1` 래치 후 Sync Abort 트랩.
+2. **시스템 콜(`SVC`) 경계 확립**
+   - [x] EL0 앱이 `SVC #imm`로 커널(`VBAR_EL1 + 0x400`)에 요청 후 `ERET` 복귀.
+3. **완료 기준**
+   - [x] EL0 태스크가 EL1 전용 페이지에 쓰면 `MMU_PERMISSION_FAULT` 트랩으로 차단됨을 단위 테스트로 증명.
+
+---
+
+## Phase 3 — OS용 기반 장치 보강 (Display 2D·VSync·RTC·WDT·Battery) (진행 중)
+**목표:** 스마트폰 UI를 버벅임 없이 그리고, 시간/복구/파일 저장 기반 완성.
+
+1. **Display 확장 (`0x1000_2000`) & GPU2D (`0x1000_4800`)**
+   - [x] **더블 버퍼링(`BACK_FB_ADDR`, `CMD=2`)** + **VSync `IRQ 6`**.
+   - [x] 하드웨어 2D 블리터(`FILL_RECT`, `BLIT_COPY`, `ALPHA_FILL_RECT`) — BootROM 프레임 렌더링에 즉시 적용.
+2. **RTC (`0x1000_4000`), Watchdog (`0x1000_4400`), Battery (`0x1000_4C00`)**
+   - [x] RTC: 현재 Unix epoch/UTC 날짜·시각 읽기 (읽기 전용).
+   - [x] Watchdog: 카운트다운 만료 시 실제 하드 리셋 트리거.
+   - [x] Battery: 호스트 텔레메트리 또는 정직한 `0xFFFFFFFF` 미제공 상태 보고.
+3. **단순 LittleFS 스타일 CoW 블록 파일시스템 포맷 정의**
+   - [ ] UFS 512B 섹터 위에 슈퍼블록·파일 엔트리·원자적 쓰기 포맷 설계 (전원 차단 복원성 검증).
+
+---
+
+## Phase 3b — AArch64 FPU/NEON · Atomics · 4코어 SMP/PSCI · DTB 확장 (완료 ✅)
+- [x] 스칼라 FPU(`SCVTF`, `FCVTZS`, `FMOV`, `FADD`, `FSUB`, `FMUL`, `FDIV`, `FSQRT`, `FCMP`) 및 NEON 벡터(`ADD`/`SUB`/`MUL`, `FADD`/`FSUB`/`FMUL`/`FDIV`, `LDR`/`STR` `S`/`D`/`Q`) 구현.
+- [x] 배리어(`DSB`/`DMB`/`ISB`), `CLREX`, `WFE`/`SEV`, `HVC`/`SMC`, 배타적/원자적 연산(`LDXR`/`LDAXR`/`STXR`/`STLXR`, `LDADD`, `CAS`) + 공유 `ExclusiveMonitor` 구현.
+- [x] 4코어 SMP(`MPIDR_EL1 Aff0=0..3`) 및 ARM PSCI v1.1 (`VERSION`, `PSCI_FEATURES`, `CPU_ON_32/64`, `CPU_OFF`, `AFFINITY_INFO_32/64`, `SYSTEM_OFF`, `SYSTEM_RESET`) 구현.
+- [x] Big-endian FDT/DTB(`0x01F0_0000`, `0xD00DFEED`) 및 Linux ARM64 Boot Protocol (`ARM\x64` `Image` 헤더 검증, `X0=DTB`, `X1=X2=X3=0`) 구현.
+- [x] 미구현 칩 5종은 DTB에서 `status = "disabled"`로 정직하게 표기하고 버스 접근 시 `BUS_FAULT` / `0xFFFFFFFF` 유지.
+- [x] 단위 테스트 16/16 통과.
+
+---
+
+## Phase 4 — Be:Comm 통신 스택 (Baseband `0x1000_6000` & eSIM `0x1000_7000`)
+**목표:** 가짜 "안테나 4칸" 없이, 실제 프로파일과 AT 핸드셰이크 결과로만 서비스 상태가 바뀌는 통신 계층 구현.
+
+1. **eSIM / NVRAM 컨트롤러 (`0x1000_7000`)**
+   - UFS의 보호 파티션(또는 별도 IndexedDB 키)과 연결.
+   - `ICCID`, `IMSI`, `PLMN`(예: Be:Comm 가상 코드), 프로파일 활성 비트 관리.
+   - **비어 있으면** 실제 `NO_SIM` 상태 반환.
+2. **Be:Comm Baseband Modem (`0x1000_6000`)**
+   - `3GPP TS 27.007` 기반 AT 명령 파이프 (`AT`, `AT+CPIN?`, `AT+CIMI`, `AT+CCID`, `AT+COPS`, `AT+CREG?`, `AT+CSQ`).
+   - eSIM 프로파일이 활성화되고 모뎀 전원이 켜졌을 때만 `REGISTERED` 상태로 전이; 미충족 시 `No Service`.
+   - `IRQ 5`로 URC(비동기 망 상태 변화, 문자/호출 수신) 통지.
+3. **완료 기준**
+   - 프로파일 없음 → `No Service` / 프로파일 설치·활성화 → `AT+CIMI` 정상 응답 & 망 등록 성공 시나리오 테스트 통과.
+
+---
+
+## Phase 5 — Wi-Fi (`0x1000_8000`), Audio (`0x1000_9000`), Sensor Hub (`0x1000_A000`)
+- **Wi-Fi**: 전원/펌웨어 로드 상태 머신(펌웨어 미로드 시 실제 타임아웃 반환) + 스캔/연결 레지스터(필요 시 별도 가상 AP 목록).
+- **Audio**: PCM 링 버퍼 DMA → Web Worker에서 메인 스레드 `AudioWorklet`으로 실제 샘플 전송.
+- **Sensor Hub**: FIFO + IRQ 기반 IMU/근접/조도 데이터 스트리밍.
+
+---
+
+## Phase 6 — Snowstrom OS 실제 부팅 & 사용자 환경
+1. **Bootloader (`BL`)**: UFS 섹터에서 커널 이미지 로드 → `X0=DTB` 규약으로 RAM 점프.
+2. **Kernel**: 물리 메모리 할당자, 선점형 스케줄러, IPC, LittleFS 스타일 VFS, `UART`/`Display`/`Touch`/`UFS`/`RIL` 드라이버.
+3. **UI Compositor & Shell**: 최소 부팅 로그 → 상태바(실제 Be:Comm 망 상태/RTC 시각/배터리) → 홈 런처 & 터치 앱 실행.
+   - **디자인/아이콘 방침**: 보드 컨트롤러와 동일한 `@iconify-json/fluent-mdl2` (MIT 라이선스 실제 Windows 10 MDL2 시스템 아이콘, `@iconify/react` 오프라인 번들링)을 사용하고, 모노스페이스 폰트와 불필요한 대문자(ALL-CAPS) 강조는 전면 배제한다.
+4. **지속 검증**: 각 Phase마다 `node:test` + `compile_applet` + `lint_applet` + `playwright-cli` 에러 0건 확인.
+
+---
+
+## 앞으로 고안해볼 설계 과제 (및 상용 커널 부팅 추가 과제)
+- UFS 1 MiB 공간 안에서 **커널 바이너리 파티션 / eSIM NVRAM 영역 / CoW 파일시스템** 구획을 어떻게 나눌지 설계.
+- 미수정 상용 ARM64 Linux/Android 커널(`init`까지 완전 부팅)을 위한 **GICv3 Redistributor & PPI 아키텍처 타이머**, **EL2(Hyp)**, **VirtIO-MMIO**, **잔여 ARMv8-A 명령어 매트릭스** 단계적 구현.
+- `Snowstrom OS`의 `Display` 해상도를 `144×256` 그대로 둘지, `GPU2D` 성능을 고려해 `180×320` 또는 `270×480`으로 올릴지 결정.
+- `Be:Comm` 가상 eSIM 프로파일 설치 흐름을 시리얼(`UART0`) 명령으로 제공할지, 별도 OS 설정 앱 화면에서 제공할지 결정.
+

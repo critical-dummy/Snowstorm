@@ -1,0 +1,119 @@
+# stru.md — SnowBoard-M1 / Snowstrom OS 시스템 구조화 문서
+
+> 현재 구현된 코드(`/src/soc/*`)와 앞으로 확장할 OS 계층의 **메모리 맵, 인터럽트 테이블, 레지스터 구조, 계층 간 경계**를 한눈에 볼 수 있게 구조화한 문서입니다.
+
+---
+
+## 1. 전체 계층 구조 (Hardware → OS → UI)
+
+```text
+┌────────────────────────────────────────────────────────────────────┐
+│  React Minimal Hardware Viewer (UI Thread)                         │
+│  App.tsx · DisplayFramebuffer.tsx (canvas+pointer) · UartConsole   │
+└──────────────────────────▲──────────────────────────┬──────────────┘
+                           │ DISPLAY_FRAME /          │ POWER / RESET /
+                           │ UART_CHUNK / SNAPSHOT    │ TOUCH_EVENT / UART_RX
+┌──────────────────────────┴──────────────────────────▼──────────────┐
+│  Web Worker Runtime (/src/soc/worker.ts)                           │
+│  - 64 MiB System RAM (SharedArrayBuffer / ArrayBuffer fallback)    │
+│  - IndexedDB UFS Sector Store (/src/soc/indexedDbStorage.ts)       │
+├────────────────────────────────────────────────────────────────────┤
+│  SnowBoard-M1 Virtual SoC (/src/soc/board.ts)                      │
+│  - CpuCore[0..3] (cpu.ts + isa.ts) + ExclusiveMonitor (64B line)   │
+│    * EL0/EL1 banked SP, VBAR_EL1, preemptive IRQ, ERET, 4KB MMU    │
+│    * FPU/NEON (V0-V31), LDXR/STXR, LSE LDADD/CAS, DSB/DMB/ISB      │
+│    * 4-core SMP (MPIDR_EL1 Aff0=0..3) & ARM PSCI v1.1 (SMC/HVC)    │
+│  - DTB Builder & Linux ARM64 Image Loader (fdt.ts)                 │
+│    * Big-endian FDT @ 0x01F0_0000, X0=DTB, X1=X2=X3=0              │
+│  - Core Online: PMIC, GIC, Timer, UART0, Display(VSync), Touch,    │
+│    RTC, Watchdog, GPU2D, Battery, UFS Storage                      │
+│  - Isolated Fault (DTB disabled): Baseband, eSIM, Wi-Fi, Audio,    │
+│    Sensor Hub                                                      │
+├────────────────────────────────────────────────────────────────────┤
+│  [Target] Snowstrom OS Guest Software (RAM @ 0x0000_0000~)         │
+│  BootROM/BL -> Kernel (Scheduler/MMU/IPC/VFS) -> HAL -> Shell/UI   │
+│  + Be:Comm Telephony Stack (RIL <-> AT Baseband <-> eSIM/LPA)      │
+└────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 2. 물리 메모리 맵 (Physical Memory Map)
+
+| 주소 범위 | 크기 | 장치 / 용도 | 현재 상태 | 비고 |
+| :--- | :--- | :--- | :--- | :--- |
+| `0x0000_0000 ~ 0x03FF_FFFF` | 64 MiB | **System RAM** | `ONLINE` | BootROM `0x0000_0000`, `VBAR_EL1` `0x0000_1000`, Secondary entry `0x0000_1500`, 문자열 `0x0000_1800`, Kernel `Image` `0x0008_0000`, DTB `0x01F0_0000` (1 MiB), FB `0x0200_0000`, Stack Top `0x03FF_FFF0` |
+| `0x1000_0000 ~ 0x1000_07FF` | 2 KiB | **PMIC & Clock** | `ONLINE` | `BOARD_ID=0x534D3101`, `RAIL=1100mV`, Reset magic `0x52535431` |
+| `0x1000_0800 ~ 0x1000_0BFF` | 1 KiB | **GIC** | `ONLINE` | GICv2 스타일 (`GICD_TYPER` 4 CPU 인터페이스로 확장, `GICD_ISENABLER0`, `ISPENDR0`, `GICC_IAR`, `GICC_EOIR`) |
+| `0x1000_0C00 ~ 0x1000_0FFF` | 1 KiB | **System Timer** | `ONLINE` | 64-bit 카운터 + One-shot/Periodic, `ID=0x54494D31`, `CNTFRQ_EL0=62.5MHz` |
+| `0x1000_1000 ~ 0x1000_1FFF` | 4 KiB | **UART0 (PL011)** | `ONLINE` | 256B RX FIFO, TX 콜백, `IMSC` bit4 = RX IRQ |
+| `0x1000_2000 ~ 0x1000_2FFF` | 4 KiB | **Display Controller** | `ONLINE` | `ID=0x44535031`, `WIDTH=144`/`HEIGHT=256`/`STRIDE=576` (**읽기 전용**), `BACK_FB_ADDR`, `CMD=2` 스왑, VSync `IRQ 6` |
+| `0x1000_3000 ~ 0x1000_3FFF` | 4 KiB | **Touchscreen** | `ONLINE` | `ID=0x54434831`, `(X, Y, STATE: 0=UP/1=DOWN/2=MOVE)` |
+| `0x1000_4000 ~ 0x1000_43FF` | 1 KiB | **RTC** | `ONLINE` | `ID=0x52544331`, 호스트 UTC Unix epoch / 날짜 / 시간 (읽기 전용) |
+| `0x1000_4400 ~ 0x1000_47FF` | 1 KiB | **Watchdog (WDT)** | `ONLINE` | `ID=0x57445431`, 만료 시 하드 리셋 (`KICK=0x57445431`) |
+| `0x1000_4800 ~ 0x1000_4BFF` | 1 KiB | **GPU2D Blitter** | `ONLINE` | `ID=0x47324431`, `FILL_RECT`, `BLIT_COPY`, `ALPHA_FILL_RECT` |
+| `0x1000_4C00 ~ 0x1000_4FFF` | 1 KiB | **Battery Fuel Gauge** | `ONLINE` | `ID=0x42415431`, 호스트 텔레메트리 또는 정직한 `0xFFFFFFFF` 미제공 표시 |
+| `0x1000_5000 ~ 0x1000_5FFF` | 4 KiB | **UFS Block Storage** | `ONLINE` | `ID=0x55465331`, 512B × 2048 섹터(1 MiB) DMA + IndexedDB |
+| `0x1000_6000 ~ 0x1000_6FFF` | 4 KiB | **Be:Comm Baseband** | `NOT_IMPLEMENTED` | DTB `disabled` · `MODEM_OFFLINE` (`BUS_FAULT` / `0xFFFFFFFF`) |
+| `0x1000_7000 ~ 0x1000_7FFF` | 4 KiB | **eSIM / NVRAM** | `NOT_IMPLEMENTED` | DTB `disabled` · `NO_SIM_IMSI` (`BUS_FAULT` / `0xFFFFFFFF`) |
+| `0x1000_8000 ~ 0x1000_8FFF` | 4 KiB | **Wi-Fi / WLAN** | `NOT_IMPLEMENTED` | DTB `disabled` · `DEV_NOT_IMPLEMENTED` (`BUS_FAULT` / `0xFFFFFFFF`) |
+| `0x1000_9000 ~ 0x1000_9FFF` | 4 KiB | **Audio Controller** | `NOT_IMPLEMENTED` | DTB `disabled` · `DEV_NOT_IMPLEMENTED` (`BUS_FAULT` / `0xFFFFFFFF`) |
+| `0x1000_A000 ~ 0x1000_AFFF` | 4 KiB | **Sensor Hub** | `NOT_IMPLEMENTED` | DTB `disabled` · `DEV_NOT_IMPLEMENTED` (`BUS_FAULT` / `0xFFFFFFFF`) |
+
+---
+
+## 3. 인터럽트(IRQ) 라우팅 구조
+
+| IRQ ID | 장치 | 트리거 조건 | 클리어 방법 | 우선순위 |
+| :---: | :--- | :--- | :--- | :---: |
+| `1` | **System Timer** | 카운트다운 만료 (`CTRL` bit2=1) | `TIMER.INT_CLEAR = 1` + `GICC_EOIR = 1` | 최고 (낮은 ID 우선) |
+| `2` | **UART0 RX** | RX FIFO 비어있지 않음 + `IMSC` bit4=1 | RX FIFO 드레인 또는 `ICR` + `GICC_EOIR = 2` | 2 |
+| `3` | **Touchscreen** | 포인터 DOWN/MOVE/UP (`CTRL` bit1=1) | `TOUCH.INT_CLEAR = 1` + `GICC_EOIR = 3` | 3 |
+| `4` | **UFS Storage** | DMA `READ`/`WRITE`/`FLUSH` 완료 | `STORAGE.INT_CLEAR = 1` + `GICC_EOIR = 4` | 4 |
+| `5` | *(예약)* Baseband | AT/URC 이벤트, 착신/SMS | 향후 모뎀 구현 시 연결 | 5 |
+| `6` | **Display VSync** | `CTRL` bit1=1 & VSync 카운트다운 만료 | `DISPLAY.VSYNC_INT_CLEAR = 1` + `GICC_EOIR = 6` | 6 |
+| `7` | *(예약)* Wi-Fi / Audio / Sensor | 패킷 수신 / PCM 버퍼 / 센서 FIFO | 향후 확장 | 7+ |
+| `1023` | **Spurious IRQ** | 활성 대기 중인 IRQ 없음 | 정상 대기 (`WFI` 복귀) | - |
+
+---
+
+## 4. 코드베이스 모듈 구조 (`/src`)
+
+- **`/src/soc/memoryMap.ts`**: 물리 주소 상수, `SMP_CORE_COUNT=4`, `KERNEL_LOAD_ADDR`, `DTB_LOAD_ADDR`, `FDT_MAGIC`, `LINUX_ARM64_IMAGE_MAGIC`, `PSCI_FN`/`PSCI_RET`, 레지스터 오프셋, IRQ ID, `BusFaultCode`.
+- **`/src/soc/isa.ts`**: AArch64 32비트 명령어 인코더(`asm`) 및 디스어셈블러(`disassemble`) — 산술/분기/시스템, 배리어(`DSB`/`DMB`/`ISB`), `CLREX`/`WFE`/`SEV`, `HVC`/`SMC`, `LDXR`/`STXR`/`LDADD`/`CAS`, 스칼라 FP, NEON 벡터.
+- **`/src/soc/cpu.ts`**: 멀티코어 `CpuCore` + 공유 `ExclusiveMonitor`(64B 라인), `V0~V31` 128비트 NEON 레지스터, `FPCR`/`FPSR`, `MPIDR_EL1`/`CNTFRQ_EL0`/`MIDR_EL1`, PSCI 콜백, `WFE`/`SEV`, 4KB MMU, `VBAR_EL1` 예외 트랩.
+- **`/src/soc/fdt.ts`**: Big-endian Flattened Device Tree(DTB) 빌더/파서 및 Linux ARM64 `Image` 헤더 파서/래퍼.
+- **`/src/soc/bus.ts`**: `SystemBus` MMIO 라우터, 정렬/읽기전용/미구현 Fault 판정 및 트레이스 링 버퍼(최대 256건).
+- **`/src/soc/pmic.ts`**: 전원·클럭·하드 리셋·레일 전압·업타임 카운터.
+- **`/src/soc/gic.ts`**: Distributor(`GICD_TYPER` 4코어)/CPU 인터페이스 인터럽트 라우터.
+- **`/src/soc/timer.ts`**: 64비트 단조 카운터 + 주기/단발 타이머.
+- **`/src/soc/uart.ts`**: PL011 스타일 시리얼 RX/TX FIFO 및 `IRQ 2` 연동.
+- **`/src/soc/display.ts`**: 읽기 전용 패널 기하 레지스터(`WIDTH`/`HEIGHT`/`STRIDE`) + RAM 프레임버퍼 스캔아웃 + VSync `IRQ 6`.
+- **`/src/soc/touch.ts`**: 포인터 `(X, Y, STATE)` 래치 및 `IRQ 3` 발생.
+- **`/src/soc/storage.ts`**: 512B 섹터 DMA 컨트롤러 + 영속화 훅(`IRQ 4`).
+- **`/src/soc/indexedDbStorage.ts`**: Web Worker 전용 IndexedDB(`snowboard-m1-ufs`) 비동기 섹터 저장소.
+- **`/src/soc/firmware.ts`**: 미니 어셈블러 기반 BootROM POST (PMIC/RAM/ISA/FPU/NEON/Atomics/DTB/SMP·PSCI/GIC/Timer/Display/Touch/RTC/WDT/GPU2D/Battery/UFS + 미구현 5칩 프로브) 및 Core 1 PSCI 트램폴린(`0x0000_1500`).
+- **`/src/soc/board.ts`**: Worker와 `node:test` 양쪽에서 동일하게 도는 4코어 보드 조립 클래스(`SnowBoardM1`), ARM PSCI v1.1 핸들러, `getDtbSummary()`, `bootLinuxImage()`.
+- **`/src/soc/worker.ts`**: 메인 UI와 분리된 CPU 실행 루프, `SharedArrayBuffer` 감지, IndexedDB 하이드레이션.
+- **`/src/soc/rtc.ts`**: 호스트 UTC 벽시계(`0x1000_4000`).
+- **`/src/soc/watchdog.ts`**: 하드웨어 감시 타이머(`0x1000_4400`, 만료 시 하드 리셋).
+- **`/src/soc/gpu2d.ts`**: 2D 하드웨어 블리터(`0x1000_4800`: `FILL_RECT`, `ALPHA_FILL_RECT`, `BLIT_COPY`).
+- **`/src/soc/battery.ts`**: 배터리 퓨얼 게이지(`0x1000_4C00`, 미연결 시 `0xFFFFFFFF`).
+- **`/src/soc/board.test.ts`**: 순수 하드웨어/예외/MMU/FPU·NEON/원자적 연산/SMP·PSCI/DTB 회귀 테스트(16/16).
+- **`/src/hooks/useSnowBoard.ts`**: Worker 생명주기, 명령 전송(`TOUCH_EVENT`, `UART_RX` 등), 스냅샷 관리.
+- **`/src/components/Win10Icons.tsx`**: MIT 라이선스 Microsoft Windows 10 **Fluent UI MDL2** 공식 시스템 아이콘(`@iconify-json/fluent-mdl2`, `2048×2048` 원본 기하)을 `@iconify/react`로 오프라인 렌더링하는 아이콘 모음.
+- **`/src/components/DisplayFramebuffer.tsx`**: 0px 직각 `9:16` 캔버스 렌더링 + 좌표 정규화 포인터 이벤트 전달.
+- **`/src/components/UartConsole.tsx`**: 기본 숨김(`>_` 아이콘 토글) 시리얼 콘솔 오버레이. 전체 UI 및 로그 출력 영역 모두 산세리프(`Plus Jakarta Sans` + `tabular-nums`) 사용, 대소문자 무관 태그 색상 매핑.
+- **`/src/App.tsx`**: 미니멀 하드웨어 뷰어 셸(캔버스 + 우측 세로 3버튼 바 + `SnowBoard-M1` 워터마크 + 콘솔 토글).
+
+---
+
+## 5. 모듈 연동·상태 공유 흐름 & UI 규약
+
+- **메모리·화면 공유 흐름**: `CpuCore`가 `GPU2D` 레지스터에 명령을 쓰면 `SystemBus`가 `ramBytes`/`ramView`를 직접 수정 → `DisplayController` `CMD=1/2` 플러시 → Worker가 `SharedArrayBuffer`(또는 `ArrayBuffer` 폴백)에서 복사본 프레임을 `DISPLAY_FRAME` 메시지로 UI 스레드 `DisplayFramebuffer` 캔버스에 전달.
+- **SMP·PSCI 연동 흐름**: BootROM/커널(Core 0)이 `SMC #0` / `HVC #0`으로 `PSCI CPU_ON` 호출 → `SnowBoardM1.handlePsciCall`이 대상 코어(1~3)를 `entryPc`와 `X0=contextId`로 깨움 → 공유 `ExclusiveMonitor`를 통해 `LDXR/STXR`, `LDADD`, `CAS` 일관성 유지 및 `SEV`/`WFE` 동기화.
+- **권한·예외 연동 흐름**: `CpuCore`의 `SCTLR_EL1.M=1`이면 모든 `FETCH`/`READ`/`WRITE`가 `TTBR0_EL1`/`TTBR1_EL1` 4KB 페이지 테이블을 거쳐 권한(`AP[2:1]`, `UXN`/`PXN`)을 검사하고, 위반 시 `ESR_EL1`/`FAR_EL1` 래치 후 `VBAR_EL1` 오프셋(`+0x200`/`+0x280`/`+0x400`/`+0x480`)으로 트랩.
+- **인터럽트 연동 흐름**: `Timer`(`IRQ 1`), `UART0`(`IRQ 2`), `Touch`(`IRQ 3`), `UFS`(`IRQ 4`), `Display VSync`(`IRQ 6`) → `GicDevice` → `CpuCore` 선점 트랩 또는 `WFI` 웨이크업.
+- **UI/아이콘 공통 규약 (보드 컨트롤러 및 향후 Snowstrom OS 공통)**:
+  - 아이콘: `@iconify-json/fluent-mdl2` 기반 Microsoft Windows 10 MDL2 시스템 아이콘(`@iconify/react` 로컬 번들링, 외부 CDN 호출 없음) 사용.
+  - 타이포그래피: 모노스페이스 폰트 전면 제거(`Plus Jakarta Sans` + `tabular-nums` 통일), 불필요한 대문자(ALL-CAPS) 강조 배제.
