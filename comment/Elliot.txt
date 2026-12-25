@@ -1,1 +1,230 @@
 Elliot - Be:Comm의 Baseband와 eSIM은 흥미로운 가상 주변장치다. 다만 현재 네트워크 등록은 실제 통신망 연결이 아닌 시뮬레이션이라는 점을 계속 명확히 구분해야 한다.
+
+Elliot - 2026-12-25 18:16:55 KST - [Engineering Review] Snowstorm / SnowBoard-M1 — Be:Comm Baseband & eSIM integration
+
+Review baseline:
+- Repository: critical-dummy/Snowstorm
+- Code commit reviewed: 0ee134f9d9aef58804347c1c23c37c5a752608af
+- Relevant preceding platform commit: 7fd2ffe3059facfe3781a4d9d146b456ed87c95f
+- Scope: worker lifecycle, IndexedDB hydration/persistence, GICv3 interrupt wiring, FDT declarations, eSIM NVRAM validation, Baseband network-state behavior, and test automation.
+- Method: static source review of the current main branch. I did not execute the project or claim that these findings have been reproduced in a running browser. Items below distinguish directly visible implementation issues from design-fidelity recommendations.
+
+Overall assessment:
+The Be:Comm additions are a useful step toward a more complete virtual handset platform. The eSIM and modem are separated into their own MMIO devices, the board connects their state, and the firmware performs an AT-command POST check. The most important remaining work is not adding more AT commands; it is making device lifecycle, persistence, and interrupt descriptions agree with one another. Those are the parts that determine whether a guest OS can rely on the virtual hardware.
+
+Elliot - 2026-12-25 18:16:55 KST - [P1] Worker can boot the board before IndexedDB hydration finishes
+
+Affected files:
+- src/soc/worker.ts: hydrateStorageAsync(), ensureBoard(), POWER_ON, STEP, HARD_RESET handlers
+- src/soc/indexedDbStorage.ts: loadAllSectors(), loadEsimProfile()
+- src/soc/esim.ts: hydrateProfile(), setPersistenceHooks()
+
+Observed implementation:
+1. hydrateStorageAsync() sets storageHydrated = true before either IndexedDB read has completed.
+2. The actual sector/profile restoration and persistence-hook installation happen later inside Promise.all(...).then(...).
+3. ensureBoard() calls hydrateStorageAsync(board), but returns the board immediately instead of returning or awaiting a readiness Promise.
+4. POWER_ON immediately calls powerOn() and steps the CPU. STEP can also power on the board and execute cycles immediately. HARD_RESET likewise proceeds without waiting for the asynchronous restore.
+
+Why this matters:
+A caller can initialize the worker and immediately power on, or send POWER_ON as the first command. In that case the BootROM can inspect the factory-empty eSIM state before a saved profile has been restored. The guest can therefore observe NO_PROFILE on one boot and READY on a later boot even though the database contents did not change.
+
+There is a second part to the same race: before setPersistenceHooks() is installed, a guest or UI command can provision/delete an eSIM profile or write UFS sectors. Such an operation can update the in-memory device without reaching IndexedDB. The later hydration can then restore older data over newer runtime state. This is a lifecycle ordering problem, not just a cosmetic delay in the UI.
+
+Suggested repair:
+- Replace the boolean-only readiness gate with a single shared storageHydrationPromise: Promise<void> created once per board.
+- Have the worker await that Promise before operations whose result depends on persistent state. At minimum this includes POWER_ON and STEP. Also consider PROBE writes and any command path that can provision/delete the eSIM or modify UFS before readiness.
+- Keep command ordering deterministic. A small worker command queue is preferable to allowing some commands to race the hydration Promise.
+- Do not set the final hydrated/ready state until both sector and eSIM reads have settled and restoration plus persistence-hook installation have completed.
+- Handle a rejected hydration Promise explicitly. The worker should expose a clear unavailable/degraded state rather than leaving storageHydrated stuck true with an unhandled rejection.
+- Decide how the board behaves when IndexedDB is unavailable or blocked. It may boot in volatile mode, but the snapshot/UI should make that limitation explicit.
+
+Acceptance tests:
+1. Seed IndexedDB with a known UFS sector and a provisioned eSIM profile.
+2. Start a fresh worker and send INIT followed immediately by POWER_ON, with IndexedDB reads deliberately delayed by a test wrapper.
+3. Verify that the first BootROM POST sees the restored eSIM profile and that the first guest read sees the restored UFS sector.
+4. Send a write/provision command while hydration is pending. Verify that it is queued or rejected clearly, never silently lost or overwritten by the old database snapshot.
+5. Repeat with IndexedDB unavailable and verify that the board enters a documented volatile mode without hanging.
+6. Verify that multiple INIT/POWER_ON messages share one hydration operation rather than starting duplicate reads.
+
+Elliot - 2026-12-25 18:16:55 KST - [P1] Touch and UFS are advertised as GICv3 devices in the DTB but only raise legacy GIC interrupts
+
+Affected files:
+- src/soc/board.ts: construction of TouchController and UfsStorageDevice
+- src/soc/touch.ts: constructor and IRQ assertion
+- src/soc/storage.ts: constructor and IRQ assertion
+- src/soc/fdt.ts: root interrupt-parent and onlinePeriphs
+- src/soc/memoryMap.ts: IRQ_ID and SPI_INTID tables
+
+Observed implementation:
+1. The FDT root sets interrupt-parent to phandle 1, which is the arm,gic-v3 node.
+2. The TouchController is constructed with only this.gic. Its event path calls the legacy gic.raiseIrq(IRQ_ID.TOUCH).
+3. UfsStorageDevice is also constructed with only this.gic. Its completion path calls the legacy gic.raiseIrq(IRQ_ID.STORAGE).
+4. Unlike the Baseband and VirtIO devices, neither Touch nor UFS is given a GICv3 callback in board.ts.
+5. The FDT onlinePeriphs table serializes p.irq directly as the second cell of a GICv3 interrupts property. However, p.irq is sourced from the legacy IRQ_ID table, not from the GICv3 SPI_INTID table.
+
+The numbering mismatch:
+- Touch: legacy IRQ_ID.TOUCH is 3, while GICv3 SPI_INTID.TOUCH is INTID 34, i.e. SPI number 2. The current FDT entry therefore describes SPI number 3 / INTID 35 instead of INTID 34.
+- UFS: legacy IRQ_ID.STORAGE is 4, while GICv3 SPI_INTID.STORAGE is INTID 35, i.e. SPI number 3. The current FDT entry describes SPI number 4 / INTID 36 instead of INTID 35.
+- Baseband currently uses IRQ_ID.BASEBAND = 5 and GICv3 SPI_INTID.BASEBAND = 37, i.e. SPI number 5. Those values happen to line up, but that coincidence should not become the mapping rule.
+
+Impact:
+A guest kernel following the DTB is told to use the GICv3 controller, but Touch and UFS interrupt events are asserted only on the separate legacy GIC device. Even if the FDT SPI numbers were corrected, the events would still not reach the GICv3 CPU interface until the board/device wiring is corrected. This can make touch input or storage completion interrupts appear to be missing to a guest OS using the advertised GICv3 topology.
+
+Suggested repair:
+- Keep the legacy GIC behavior if it is still required by the existing firmware/tests, but add a GICv3 interrupt callback path for TouchController and UfsStorageDevice, following the pattern already used by BasebandModemDevice.
+- On an asserted device interrupt, raise the matching GICv3 SPI; on deassertion/reset/acknowledgement, clear it according to the device's actual interrupt semantics.
+- Do not reuse IRQ_ID values when serializing GICv3 interrupt specifiers. Derive the SPI number from SPI_INTID - SPI_BASE, or define a dedicated FDT mapping table so the distinction is impossible to miss.
+- Keep the FDT's interrupt-parent consistent with the controller that actually receives the event. If the intended OS-facing controller is GICv3, all devices marked with that parent must route through GICv3.
+- Add a small helper for converting a GICv3 INTID into the DTB's SPI specifier rather than hand-writing numbers in multiple places.
+
+Acceptance tests:
+1. Parse the generated DTB and assert that Touch uses SPI number 2 and UFS uses SPI number 3, with the expected trigger flags.
+2. Trigger a touch event and a UFS completion independently. Verify that GICv3 reports the matching pending INTID on the intended core.
+3. Read/acknowledge the interrupt through the GICv3 CPU interface and verify the pending state clears correctly.
+4. Verify that the existing legacy GIC tests still pass if legacy compatibility is intentionally retained.
+5. Add a mapping test that fails if an IRQ_ID value is accidentally passed as a GICv3 SPI number.
+
+Elliot - 2026-12-25 18:16:55 KST - [P1] eSIM NVRAM writes are fire-and-forget and can report persistence without proving that the transaction committed
+
+Affected files:
+- src/soc/indexedDbStorage.ts: saveEsimProfile(), clearEsimProfile()
+- src/soc/esim.ts: EsimPersistenceHooks, provisionWithCode(), deleteProfile(), getState()
+- src/soc/worker.ts: eSIM persistence-hook installation
+
+Observed implementation:
+- saveEsimProfile() and clearEsimProfile() return void.
+- Each method starts a Promise chain, opens a readwrite transaction, calls put() or delete(), and then returns without observing transaction completion.
+- The try/catch only catches errors thrown synchronously while creating the transaction or request. IndexedDB transaction failures such as aborts and quota-related failures can occur asynchronously and are not surfaced by this code.
+- The eSIM device updates its in-memory profile and reports provisioning success independently of whether the IndexedDB transaction has committed.
+- persistentBacking describes the availability of the backing store/hook, not proof that the most recent profile write is durable.
+
+Impact:
+The modem/eSIM can appear provisioned in the current session while a reload loses the profile. A user or guest OS may interpret READY and persistent backing as evidence that the profile was safely stored, even though the write may later abort. Delete has the same observability problem: the current session can show NO_PROFILE while the old record remains in IndexedDB if deletion fails.
+
+Suggested repair:
+- Make the IndexedDB methods return Promise results that settle on transaction complete, error, and abort, not merely on request creation.
+- Surface persistence failure distinctly from profile validation failure. For example, preserve the in-memory result but expose a PERSISTENCE_ERROR status/event, or make a persistent provisioning path remain pending until the transaction has committed.
+- Do not silently swallow transaction failures. Keep the board operational if that is the chosen policy, but report that the state is volatile and why.
+- Consider serializing profile writes and deletes so that rapid provision/delete/provision sequences cannot complete out of order.
+- Ensure the UI and BootROM distinguish “profile is active in RAM” from “profile has been committed to persistent NVRAM”.
+
+Acceptance tests:
+1. Successful put resolves only after tx.oncomplete.
+2. A transaction abort/rejection is reported to the caller and the eSIM state exposes a persistence failure.
+3. A failed delete does not falsely report a durable removal.
+4. Rapid provision/delete operations are serialized and the final persisted record matches the final device state.
+5. Reload the worker after a confirmed successful write and verify the profile is restored.
+
+Elliot - 2026-12-25 18:16:55 KST - [P2] Persisted eSIM records need complete schema validation before hydration
+
+Affected files:
+- src/soc/indexedDbStorage.ts: loadEsimProfile()
+- src/soc/esim.ts: EsimNvramProfile and hydrateProfile()
+
+Observed implementation:
+loadEsimProfile() currently accepts a stored object when it is an object and iccid/imsi are strings. hydrateProfile() then copies the object and marks it READY. The remaining fields are not validated before they are trusted by the modem or UI.
+
+Why this matters:
+IndexedDB contents can outlive code versions and can also be modified or corrupted. A malformed record could contain an incorrect version, invalid digit lengths, a mismatched carrier/MCC-MNC pair, invalid timestamps, or unexpected field types. The current check does not establish that the ICCID is 20 numeric digits with the expected checksum or that the IMSI is 15 numeric digits with the expected prefix. A string-only check is not enough to establish that the record is a valid virtual profile.
+
+Suggested repair:
+- Add a single validateEsimNvramProfile(value: unknown) function that returns a validated typed record or a structured validation error.
+- Validate version, ICCID length/charset/prefix/check digit, IMSI length/charset/prefix, carrier, MCC/MNC consistency, provisionedAtMs, and writeCount.
+- Keep schema validation in one place and call it both when loading from IndexedDB and when accepting any externally supplied hydration data.
+- On invalid data, do not mark the profile READY. Either quarantine/delete the bad record and return NO_PROFILE with a diagnostic, or expose a dedicated corrupt-profile state so the user can understand what happened.
+- Add a migration path if the profile schema changes in a future release.
+
+Acceptance tests:
+1. Valid current-version records hydrate successfully.
+2. Wrong version, short/long IDs, non-digit IDs, invalid ICCID checksum, and inconsistent MCC/MNC are rejected.
+3. A malformed record does not crash the worker or make Baseband report SIM READY.
+4. Unknown future schema versions are handled explicitly instead of being silently treated as current records.
+
+Additional data-handling note:
+EsimNvramProfile currently stores activationCode alongside the derived virtual identifiers. If the activation code is only needed to derive the simulated ICCID/IMSI, consider not persisting it after provisioning. If retaining it is an intentional debugging feature, label it as test-only data and avoid treating this field as a real SM-DP+ credential. The current implementation is a local simulation and does not perform genuine eUICC profile download or cryptographic authentication.
+
+Elliot - 2026-12-25 18:16:55 KST - [P2] eSIM presence is currently treated as proof of cellular network registration
+
+Affected files:
+- src/soc/baseband.ts: syncNetworkFromEsim(), setSignalStrength(), AT+COPS?, AT+CREG?, AT+CGREG?, AT+CEREG?, AT+CSQ
+
+Observed implementation:
+syncNetworkFromEsim() sets regStat = 1 whenever the modem is enabled and the eSIM has an active profile. It then assigns the configured RSSI/BER. The modem consequently reports a home-network registration and Be:Comm operator as soon as a profile is provisioned.
+
+Why this matters:
+SIM/eSIM readiness and cellular network registration are separate states. A valid subscription profile can exist while the radio is disabled, no virtual cell is available, registration is denied, or the modem is still searching. The current behavior collapses all of those states into “registered”. That is acceptable only if SnowBoard-M1 intentionally models an always-available virtual Be:Comm network; it should not be mistaken for a general modem state machine.
+
+Suggested repair:
+- Split SIM readiness from radio/network registration. CPIN should continue to report profile readiness independently.
+- Add a virtual network/radio environment state that controls whether a cell is available and whether the modem is allowed to register.
+- Keep signal quality independent from profile presence. No service should normally expose unknown signal quality rather than a default positive RSSI.
+- Model at least searching, not registered, home registered, roaming, and registration denied (or document a smaller intentional subset).
+- If the always-on virtual carrier behavior is deliberate, document it as an explicit simulation mode rather than deriving it implicitly from eSIM presence.
+
+Acceptance tests:
+1. Active eSIM with no virtual cell: CPIN READY, but CREG/CEREG not registered and COPS reports no selected operator.
+2. Active eSIM with a virtual Be:Comm cell: modem registers and reports the expected operator/signal.
+3. Radio disabled with an active profile: SIM remains READY but network registration drops.
+4. Removing the eSIM clears SIM readiness and any subscription-dependent modem state.
+
+Elliot - 2026-12-25 18:16:55 KST - [P2] Test coverage exists, but there is no npm test command or verified CI result for this code revision
+
+Affected files:
+- package.json: scripts
+- src/soc/board.test.ts
+- plan.md
+- GitHub Actions status for the reviewed feature commit
+
+Observed implementation/repository state:
+- package.json includes tsx as a devDependency, and board.test.ts contains a substantial node:test-based suite.
+- The package scripts expose dev/build/preview/clean/lint, but no test script.
+- plan.md records 22/22 tests, but I could not independently verify that result from a CI run for the reviewed feature commit.
+- The GitHub workflow-run and combined-status lookups available during this review returned no run/status evidence for that feature commit.
+
+Suggested repair:
+- Add a deterministic test script, for example: "test": "tsx --test src/soc/board.test.ts".
+- Add a CI workflow that runs install, lint, test, and production build on pushes and pull requests.
+- Keep test counts generated from actual test-run output rather than manually maintained claims.
+- Add browser/worker integration coverage for IndexedDB hydration and transaction completion. The current callback-based eSIM tests are useful unit tests, but they do not prove that a real IndexedDB database survives a browser reload.
+- Add DTB/GICv3 integration tests and the malformed-NVRAM cases listed above.
+
+Acceptance tests:
+1. npm test exits non-zero on a failing unit test and zero only when the complete suite passes.
+2. CI runs lint, unit tests, and production build for every change to src/soc/** and relevant configuration.
+3. CI artifacts/logs clearly show the test count and commit SHA.
+4. A browser-level test provisions an eSIM profile, reloads/restarts the worker, and verifies the profile and UFS data are restored.
+
+Elliot - 2026-12-25 18:16:55 KST - [P2] Clarify the boundary between the simulated Be:Comm service and real cellular/eSIM standards
+
+Affected files:
+- src/soc/esim.ts
+- src/soc/baseband.ts
+- firmware / POST output and user-facing documentation
+
+Current behavior and boundary:
+The eSIM accepts local string patterns and derives deterministic virtual ICCID/IMSI values from them. The Baseband exposes a TS 27.007-inspired AT command subset. There is no actual SM-DP+ connection, ES9+ profile download, eUICC cryptographic authentication, cellular PHY, or real carrier registration in this implementation. The current code is useful as a virtual peripheral model, but it is not a real eSIM provisioning stack or cellular modem.
+
+Suggested repair:
+- Keep the implementation and UI wording explicit that this is a Be:Comm virtual profile and virtual network.
+- Avoid phrases that imply a real GSMA SGP.22 profile download or actual cellular connectivity has been implemented. “SGP.22-inspired local provisioning simulation” and “TS 27.007-inspired AT command subset” are safer, accurate descriptions.
+- When the architecture grows, keep the virtual backend behind an interface so a more realistic simulated network can be introduced without pretending the browser emulator has a physical radio.
+- Add a short capabilities/limitations section to the documentation, including what a guest OS can currently test and what remains outside the model.
+
+Acceptance tests / documentation checks:
+1. A fresh profile is visibly labelled virtual.
+2. Network registration is labelled simulated and does not imply internet access.
+3. Documentation lists unsupported real-world provisioning and radio features.
+4. Tests assert deterministic virtual identifiers and state clearly that they are simulation identifiers.
+
+Suggested implementation order:
+1. Make worker hydration a readiness barrier and add deterministic race tests.
+2. Correct Touch/UFS GICv3 routing and DTB SPI numbering.
+3. Make eSIM persistence transactional and observable.
+4. Validate persisted profile records.
+5. Separate SIM readiness from radio/network registration, or explicitly document the always-on virtual network mode.
+6. Add test/CI automation and the IndexedDB browser integration test.
+7. Tighten the wording around the virtual Be:Comm boundary.
+
+These findings should be tracked as separate engineering issues rather than implemented as one large refactor. The hydration race and interrupt mismatch affect platform correctness; persistence observability affects data durability; the remaining items improve robustness, fidelity, and maintainability.
+
+End of review.
