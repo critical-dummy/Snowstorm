@@ -115,7 +115,7 @@
 - **`/src/soc/uart.ts`**: PL011 스타일 시리얼 RX/TX FIFO 및 `IRQ 2` 연동 + `writeTxByteDirect`/`popRxByteDirect`.
 - **`/src/soc/display.ts`**: 읽기 전용 패널 기하 레지스터(`WIDTH`/`HEIGHT`/`STRIDE`) + RAM 프레임버퍼 스캔아웃 + VSync `IRQ 6`.
 - **`/src/soc/touch.ts`**: 포인터 `(X, Y, STATE)` 래치 및 `IRQ 3` 발생.
-- **`/src/soc/storage.ts`**: 512B 섹터 DMA 컨트롤러 + 비블로킹 직렬 영속 큐(`persistChain`, `persistenceState`/`persistenceError`/`pendingWrites`, `STATUS` bit4, `flushPersistence()`) + `IRQ 4` / `SPI 3`.
+- **`/src/soc/storage.ts`**: 512B 섹터 DMA 컨트롤러 + 비블로킹 직렬 영속 큐(LBA별 `sectorGen`/`committedGen`/`failedSectors`, `dirtyLbas`/`failedLbas`, `retryDirtySectors()`, `STATUS` bit4, `flushPersistence()`) + `IRQ 4` / `SPI 3`.
 - **`/src/soc/baseband.ts`**: Be:Comm 가상 Baseband 모뎀(`0x1000_6000`, TS 27.007-inspired AT 서브셋, `VirtualCellMode` 분리: `NO_SERVICE`/`SEARCHING`/`HOME`/`ROAMING`/`DENIED`, `simulatedNetwork: true`, `CORRUPT`/`UNSUPPORTED_VERSION` 오류 구분).
 - **`/src/soc/esim.ts`**: Be:Comm 가상 eSIM Secure Element(`0x1000_7000`, SGP.22-inspired 로컬 시뮬레이션, `validateEsimNvramProfile()`, `activationCode` 미저장, 직렬화 영속 큐 + `persistenceState`/`persistenceError`, 손상/미지원 버전 원본 격리 보존).
 - **`/src/soc/indexedDbStorage.ts`**: Web Worker 전용 IndexedDB(`snowboard-m1-ufs` v2) — `tx.oncomplete`/`onerror`/`onabort` 기반 트랜잭션 Promise, UFS `sectors` + eSIM `nvram` 직렬 저장/로드(`EsimLoadResult`).

@@ -100,9 +100,9 @@
 - [x] **GICv3 권위 라우팅 & DTB `spiSpecFromIntid()`**: `Timer`/`UART0`/`Touch`/`UFS`/`Display VSync`/`Baseband`/`virtio-blk`/`virtio-console` 8개 SPI 매트릭스 일치 검증 + 레거시 GIC 이중 발행 + `gic || gicv3` WFI 깨우기.
 - [x] **eSIM NVRAM 트랜잭션·검증·격리 보존**: `tx.oncomplete`/`onerror`/`onabort` Promise, 직렬 큐, `persistenceState`/`persistenceError`, `activationCode` 미저장, `CORRUPT`/`UNSUPPORTED_VERSION` 원본 보존 격리.
 - [x] **Baseband `VirtualCellMode` 분리**: `NO_SERVICE`/`SEARCHING`/`HOME`/`ROAMING`/`DENIED` 독립 제어, `simulatedNetwork: true`, 표준 경계 문구 정리.
-- [x] **`npm test` 스크립트 & `.github/workflows/ci.yml` + `package-lock.json`**: `esbuild ^0.28.0` 피어 충돌 정리 후 `package-lock.json` 생성(`npm ci --dry-run` 통과), 단위 테스트 **28/28 통과**, `tsc --noEmit` 0 에러, `playwright-cli` 리로드 실측(`boot#1` → `boot#2`, 콘솔 에러 0건) 확인.
-- [x] **`PROBE READ` 하이드레이션 게이트 & UFS 영속화 오류 관측성**: `shouldHydrateForCommand()`로 모든 `PROBE` 게이트, `UfsStorageDevice` 직렬 큐/`persistenceState`/`persistenceError`/`STATUS` bit4 노출.
-- [ ] *(남은 검증 과제)* 푸시 후 **원격 GitHub Actions CI 실실행 통과(green)** 확인 및 eSIM 프로비저닝 UI 연동 후 브라우저 리로드 E2E 검증.
+- [x] **`npm test` 스크립트 & `.github/workflows/ci.yml` + `package-lock.json`**: 원격 GitHub Actions **CI run #3 (`51770310027`, commit `962c963`) GREEN** (`npm ci` 177 pkgs, `lint`, `test` 28/28, `build`).
+- [x] **`PROBE READ` 하이드레이션 게이트 & UFS LBA별 독립 내구성 추적**: `shouldHydrateForCommand()`로 모든 `PROBE` 게이트, `UfsStorageDevice` LBA별 세대/실패 맵(`dirtyLbas`/`failedLbas`), `retryDirtySectors()`, `STATUS` bit4 유지 및 회귀 테스트 5종 검증(로컬 28/28 통과, `tsc --noEmit` 0 에러, `playwright-cli` 에러 0건).
+- [ ] *(남은 검증 과제)* 이번 LBA별 추적 커밋의 원격 CI 재통과 확인 및 eSIM 프로비저닝 UI 연동 후 브라우저 리로드 E2E 검증.
 
 ---
 

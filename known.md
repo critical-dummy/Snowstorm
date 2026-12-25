@@ -267,5 +267,11 @@
 - **CI 락파일 블로커 (`package-lock.json`)**: `package.json`의 루트 `"esbuild": "^0.25.0"`이 `vite@8.4.6`/`tsx@4` 요구 범위(`^0.28.0`)와 충돌하고 있었고, `package-lock.json` 자체가 없어 GitHub Actions `setup-node@v4` 캐시 단계에서 실패했다. `"esbuild": "^0.28.0"`으로 정렬한 뒤 `npm install --package-lock-only`로 `package-lock.json`을 생성해 `npm ci --dry-run` 통과를 확인했다.
 - **`PROBE READ` 하이드레이션 게이트**: `shouldHydrateForCommand()`(`src/soc/hydration.ts`)를 도입해 `worker.ts`가 `PROBE`의 `READ`/`WRITE` 모두 hydration 완료 이후 실행하도록 통일했다.
 - **UFS 영속화 오류 관측성**: `hydration.ts`의 빈 `.catch(() => {})`를 제거하고, `UfsStorageDevice`에 직렬 비동기 큐(`persistChain`), `pendingWrites`, `persistenceState`, `persistenceError`, `STORAGE_REG.STATUS` bit 4(`STATUS_PERSISTENCE_ERROR`), `flushPersistence()`, `setOnPersistenceUpdate()`를 추가해 CPU 비블로킹을 유지하면서 스냅샷에 오류를 즉시 반영한다.
-- **검증 현황**: `npm test` **28/28 통과**, `tsc --noEmit` 0 에러, `compile_applet` 성공, `playwright-cli` 리로드 실측(`boot#1` → `boot#2`, 콘솔 에러 0건).
+- **검증 현황**: 원격 GitHub Actions **CI run #3 (`51770310027`, commit `962c963`) GREEN** (`npm ci`, `npm run lint`, `npm test` 28/28, `npm run build`).
+
+### 10.4 후속 리뷰(`962c963`) 반영 — UFS LBA별 독립 내구성 추적
+- 기존 전역 `persistOpSeq` 모델은 LBA 4 쓰기 실패 후 무관한 LBA 5 쓰기가 성공해도 장치 전체를 `'committed'`로 덮어쓰는 의미적 버그가 있었다(블록 장치는 단일 레코드인 eSIM과 다름).
+- `UfsStorageDevice`를 LBA별 세대 맵(`sectorGen`, `committedGen`, `failedSectors`, `flushError`)과 `dirtyLbas`/`failedLbas` 노출, 최신 RAM 내용을 다시 쓰는 `retryDirtySectors()` 구조로 교체했다.
+- 어떤 LBA든 미커밋 실패 상태로 남아 있는 한 `persistenceState === 'error'`와 `STORAGE_REG.STATUS` bit 4가 유지되며, 모든 실패 LBA가 재시도 또는 최신 세대 덮어쓰기로 커밋되어야만 `'committed'`로 돌아간다. (`npm test` **28/28 통과**, `tsc --noEmit` 0 에러, `playwright-cli` 콘솔 에러 0건.)
+
 

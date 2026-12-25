@@ -41,6 +41,8 @@ export interface StorageState {
   persistenceState: StoragePersistenceState;
   persistenceError: string | null;
   pendingWrites: number;
+  dirtyLbas: number[];
+  failedLbas: number[];
 }
 
 const CTRL_ENABLE = 1 << 0;
@@ -66,7 +68,11 @@ export class UfsStorageDevice {
   private persistenceState: StoragePersistenceState = 'volatile';
   private persistenceError: string | null = null;
   private pendingWrites = 0;
-  private persistOpSeq = 0;
+  private hasEverCommitted = false;
+  private flushError: string | null = null;
+  private readonly sectorGen = new Map<number, number>();
+  private readonly committedGen = new Map<number, number>();
+  private readonly failedSectors = new Map<number, { lba: number; gen: number; error: string }>();
   private persistChain: Promise<void> = Promise.resolve();
   private onSectorWrite?: (lba: number, data: Uint8Array) => void | Promise<void>;
   private onFlush?: () => void | Promise<void>;
@@ -106,34 +112,133 @@ export class UfsStorageDevice {
     return this.persistChain;
   }
 
-  private enqueuePersistence(opName: string, fn: () => void | Promise<void>): void {
+  private getSortedFailedLbas(): number[] {
+    return Array.from(this.failedSectors.keys()).sort((a, b) => a - b);
+  }
+
+  private getSortedDirtyLbas(): number[] {
+    const dirty = new Set<number>(this.failedSectors.keys());
+    for (const [lba, gen] of this.sectorGen.entries()) {
+      if (gen > (this.committedGen.get(lba) ?? 0)) {
+        dirty.add(lba);
+      }
+    }
+    return Array.from(dirty).sort((a, b) => a - b);
+  }
+
+  private recomputePersistenceState(): void {
     if (!this.persistentBacking) {
       this.persistenceState = 'volatile';
+      this.persistenceError = null;
       return;
     }
-    const seq = ++this.persistOpSeq;
-    this.pendingWrites += 1;
-    this.persistenceState = 'pending';
+
+    const failedLbas = this.getSortedFailedLbas();
+    if (failedLbas.length > 0 || this.flushError !== null) {
+      const parts = failedLbas.map((lba) => this.failedSectors.get(lba)!.error);
+      if (this.flushError !== null) {
+        parts.push(this.flushError);
+      }
+      this.persistenceState = 'error';
+      this.persistenceError = parts.join('; ');
+      return;
+    }
+
+    if (this.pendingWrites > 0) {
+      this.persistenceState = 'pending';
+      this.persistenceError = null;
+      return;
+    }
+
+    this.persistenceState = this.hasEverCommitted ? 'committed' : 'idle';
     this.persistenceError = null;
+  }
+
+  private enqueueSectorWrite(lba: number, data: Uint8Array): void {
+    if (!this.persistentBacking || !this.onSectorWrite) {
+      this.recomputePersistenceState();
+      return;
+    }
+    const gen = (this.sectorGen.get(lba) ?? 0) + 1;
+    this.sectorGen.set(lba, gen);
+    this.pendingWrites += 1;
+    this.recomputePersistenceState();
     this.onPersistenceUpdate?.(this.getState());
 
+    const writer = this.onSectorWrite;
     this.persistChain = this.persistChain
-      .then(() => Promise.resolve().then(fn))
+      .then(() => Promise.resolve().then(() => writer(lba, data)))
       .then(() => {
         this.pendingWrites = Math.max(0, this.pendingWrites - 1);
-        if (seq === this.persistOpSeq && this.pendingWrites === 0) {
-          this.persistenceState = 'committed';
-          this.persistenceError = null;
+        this.hasEverCommitted = true;
+        if (gen > (this.committedGen.get(lba) ?? 0)) {
+          this.committedGen.set(lba, gen);
         }
+        const failed = this.failedSectors.get(lba);
+        if (failed && gen >= failed.gen) {
+          this.failedSectors.delete(lba);
+        }
+        this.recomputePersistenceState();
         this.onPersistenceUpdate?.(this.getState());
       })
       .catch((err: unknown) => {
         this.pendingWrites = Math.max(0, this.pendingWrites - 1);
         const msg = err instanceof Error ? err.message : String(err);
-        this.persistenceState = 'error';
-        this.persistenceError = `${opName} failed: ${msg}`;
+        if (gen >= (this.committedGen.get(lba) ?? 0)) {
+          this.failedSectors.set(lba, {
+            lba,
+            gen,
+            error: `write LBA ${lba} failed: ${msg}`,
+          });
+        }
+        this.recomputePersistenceState();
         this.onPersistenceUpdate?.(this.getState());
       });
+  }
+
+  private enqueueFlush(): void {
+    if (!this.persistentBacking || !this.onFlush) {
+      this.recomputePersistenceState();
+      return;
+    }
+    this.pendingWrites += 1;
+    this.recomputePersistenceState();
+    this.onPersistenceUpdate?.(this.getState());
+
+    const flusher = this.onFlush;
+    this.persistChain = this.persistChain
+      .then(() => Promise.resolve().then(() => flusher()))
+      .then(() => {
+        this.pendingWrites = Math.max(0, this.pendingWrites - 1);
+        this.flushError = null;
+        this.hasEverCommitted = true;
+        this.recomputePersistenceState();
+        this.onPersistenceUpdate?.(this.getState());
+      })
+      .catch((err: unknown) => {
+        this.pendingWrites = Math.max(0, this.pendingWrites - 1);
+        const msg = err instanceof Error ? err.message : String(err);
+        this.flushError = `flush failed: ${msg}`;
+        this.recomputePersistenceState();
+        this.onPersistenceUpdate?.(this.getState());
+      });
+  }
+
+  /**
+   * Re-persists the latest in-memory bytes for every currently failed dirty LBA
+   * (never replaying stale data from older failed writes).
+   */
+  public retryDirtySectors(): Promise<void> {
+    if (!this.persistentBacking || !this.onSectorWrite) {
+      return this.persistChain;
+    }
+    const targetLbas = this.getSortedFailedLbas();
+    for (const lba of targetLbas) {
+      const offset = lba * STORAGE_SECTOR_SIZE;
+      const latestCopy = this.diskBytes.slice(offset, offset + STORAGE_SECTOR_SIZE);
+      this.enqueueSectorWrite(lba, latestCopy);
+    }
+    return this.persistChain;
   }
 
   private syncIrqLine(): void {
@@ -157,11 +262,7 @@ export class UfsStorageDevice {
     this.persistentBacking = options.persistentBacking;
     this.onSectorWrite = options.onSectorWrite;
     this.onFlush = options.onFlush;
-    if (!this.persistentBacking) {
-      this.persistenceState = 'volatile';
-    } else if (this.persistenceState === 'volatile') {
-      this.persistenceState = 'idle';
-    }
+    this.recomputePersistenceState();
     this.onPersistenceUpdate?.(this.getState());
   }
 
@@ -186,9 +287,7 @@ export class UfsStorageDevice {
     const copy = data.slice();
     this.diskBytes.set(copy, lba * STORAGE_SECTOR_SIZE);
     this.writeSectors += 1;
-    if (this.onSectorWrite) {
-      this.enqueuePersistence(`write LBA ${lba}`, () => this.onSectorWrite!(lba, copy));
-    }
+    this.enqueueSectorWrite(lba, copy);
     return true;
   }
 
@@ -197,9 +296,7 @@ export class UfsStorageDevice {
   }
 
   public flushDirect(): void {
-    if (this.onFlush) {
-      this.enqueuePersistence('flush', () => this.onFlush!());
-    }
+    this.enqueueFlush();
   }
 
   /** Resets controller registers while preserving non-volatile sector contents and persistence diagnostics. */
@@ -232,6 +329,8 @@ export class UfsStorageDevice {
       persistenceState: this.persistenceState,
       persistenceError: this.persistenceError,
       pendingWrites: this.pendingWrites,
+      dirtyLbas: this.getSortedDirtyLbas(),
+      failedLbas: this.getSortedFailedLbas(),
     };
   }
 
@@ -328,18 +427,11 @@ export class UfsStorageDevice {
         const sectorCopy = ramBytes.slice(this.dmaAddr, this.dmaAddr + STORAGE_SECTOR_SIZE);
         this.diskBytes.set(sectorCopy, diskOff);
         this.writeSectors += 1;
-        if (this.onSectorWrite) {
-          const targetLba = this.lba;
-          this.enqueuePersistence(`write LBA ${targetLba}`, () =>
-            this.onSectorWrite!(targetLba, sectorCopy),
-          );
-        }
+        this.enqueueSectorWrite(this.lba, sectorCopy);
         break;
       }
       case STORAGE_CMD.FLUSH:
-        if (this.onFlush) {
-          this.enqueuePersistence('flush', () => this.onFlush!());
-        }
+        this.enqueueFlush();
         break;
       case STORAGE_CMD.IDENTIFY:
         break;

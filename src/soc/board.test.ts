@@ -1891,10 +1891,10 @@ test('PROBE READ is gated behind hydration and observes restored eSIM/UFS state'
   assert.equal(new DataView(board.storage.readSectorDirect(2).buffer).getUint32(0, true), 0x1234_abcd);
 });
 
-test('UFS persistence failures stay non-blocking while surfacing degraded state over snapshot and MMIO STATUS', async () => {
-  let failNext = true;
+test('UFS tracks per-LBA durability independently, retries latest bytes, and keeps STATUS error set while any LBA is dirty', async () => {
+  const failingLbas = new Set<number>([4]);
+  const persisted = new Map<number, number>();
   const recordedStates: string[] = [];
-  const ops: string[] = [];
 
   const board = new SnowBoardM1();
   board.storage.setOnPersistenceUpdate((st) => {
@@ -1905,12 +1905,12 @@ test('UFS persistence failures stay non-blocking while surfacing degraded state 
     async loadAllSectors() {
       return { available: true, sectors: [] };
     },
-    async putSector(lba) {
-      ops.push(`put:${lba}`);
-      if (failNext) {
-        failNext = false;
-        throw new Error('indexeddb quota full');
+    async putSector(lba, data) {
+      const word = new DataView(data.buffer, data.byteOffset, data.byteLength).getUint32(0, true);
+      if (failingLbas.has(lba)) {
+        throw new Error(`quota full on LBA ${lba}`);
       }
+      persisted.set(lba, word);
     },
     async loadEsimProfile() {
       return { available: true, status: 'empty', profile: null, rawRecord: null, reason: null };
@@ -1921,38 +1921,113 @@ test('UFS persistence failures stay non-blocking while surfacing degraded state 
 
   await controller.ensureHydrated(board);
 
-  // Write LBA 4 via MMIO DMA -> in-memory disk succeeds immediately without throwing
+  // 1) Fail LBA 4 via MMIO DMA -> RAM stays intact, snapshot & MMIO STATUS report error
   board.bus.write32(UFS_DMA_TX_ADDR, 0xcafe_babe);
   board.bus.write32(STORAGE_BASE + STORAGE_REG.LBA, 4);
   board.bus.write32(STORAGE_BASE + STORAGE_REG.DMA_ADDR, UFS_DMA_TX_ADDR);
   board.bus.write32(STORAGE_BASE + STORAGE_REG.CMD, STORAGE_CMD.WRITE);
   assert.equal(new DataView(board.storage.readSectorDirect(4).buffer).getUint32(0, true), 0xcafe_babe);
-
   await board.storage.flushPersistence();
 
-  const failedSnap = board.getSnapshot(10).storage;
-  assert.equal(failedSnap.persistenceState, 'error');
-  assert.equal(failedSnap.pendingWrites, 0);
-  assert.match(failedSnap.persistenceError ?? '', /write LBA 4 failed: indexeddb quota full/);
+  const s1 = board.getSnapshot(10).storage;
+  assert.equal(s1.persistenceState, 'error');
+  assert.deepEqual(s1.failedLbas, [4]);
+  assert.deepEqual(s1.dirtyLbas, [4]);
+  assert.match(s1.persistenceError ?? '', /write LBA 4 failed: quota full on LBA 4/);
   assert.ok((board.bus.read32(STORAGE_BASE + STORAGE_REG.STATUS) & (1 << 4)) !== 0);
   assert.ok(recordedStates.includes('pending'));
   assert.ok(recordedStates.includes('error'));
 
-  // Resetting controller registers preserves active persistence error diagnostic
-  board.storage.reset();
-  assert.equal(board.storage.getState().persistenceState, 'error');
-
-  // Subsequent successful write commits cleanly and clears error state
+  // Successful unrelated write to LBA 5 MUST NOT clear LBA 4's error or dirty state
   const sector5 = new Uint8Array(STORAGE_SECTOR_SIZE);
   new DataView(sector5.buffer).setUint32(0, 0xdead_beef, true);
-  assert.equal(board.storage.writeSectorDirect(5, sector5), true);
+  board.storage.writeSectorDirect(5, sector5);
   await board.storage.flushPersistence();
 
-  const okSnap = board.getSnapshot(10).storage;
-  assert.equal(okSnap.persistenceState, 'committed');
-  assert.equal(okSnap.persistenceError, null);
-  assert.equal(okSnap.pendingWrites, 0);
+  const s2 = board.getSnapshot(10).storage;
+  assert.equal(s2.persistenceState, 'error');
+  assert.deepEqual(s2.failedLbas, [4]);
+  assert.deepEqual(s2.dirtyLbas, [4]);
+  assert.equal(persisted.get(5), 0xdead_beef);
+  assert.equal(persisted.has(4), false);
+  assert.ok((board.bus.read32(STORAGE_BASE + STORAGE_REG.STATUS) & (1 << 4)) !== 0);
+
+  // Resetting controller registers preserves active dirty/error tracking
+  board.storage.reset();
+  assert.equal(board.storage.getState().persistenceState, 'error');
+  assert.deepEqual(board.storage.getState().failedLbas, [4]);
+
+  // 2) Retry dirty LBA 4 after updating RAM -> writes latest bytes and transitions to committed
+  failingLbas.delete(4);
+  const sector4Latest = new Uint8Array(STORAGE_SECTOR_SIZE);
+  new DataView(sector4Latest.buffer).setUint32(0, 0x4444_0002, true);
+  board.storage.hydrateSector(4, sector4Latest);
+  await board.storage.retryDirtySectors();
+
+  const s3 = board.getSnapshot(10).storage;
+  assert.equal(s3.persistenceState, 'committed');
+  assert.deepEqual(s3.failedLbas, []);
+  assert.deepEqual(s3.dirtyLbas, []);
+  assert.equal(s3.persistenceError, null);
+  assert.equal(persisted.get(4), 0x4444_0002);
   assert.equal(board.bus.read32(STORAGE_BASE + STORAGE_REG.STATUS) & (1 << 4), 0);
-  assert.deepEqual(ops, ['put:4', 'put:5']);
+
+  // 3) Fail earlier gen of LBA 4, then overwrite LBA 4 with newer succeeding gen -> clears LBA 4
+  failingLbas.add(4);
+  const gen1 = new Uint8Array(STORAGE_SECTOR_SIZE);
+  new DataView(gen1.buffer).setUint32(0, 0x0001_0001, true);
+  board.storage.writeSectorDirect(4, gen1);
+  await board.storage.flushPersistence();
+  assert.deepEqual(board.storage.getState().failedLbas, [4]);
+
+  failingLbas.delete(4);
+  const gen2 = new Uint8Array(STORAGE_SECTOR_SIZE);
+  new DataView(gen2.buffer).setUint32(0, 0x0002_0002, true);
+  board.storage.writeSectorDirect(4, gen2);
+  await board.storage.flushPersistence();
+
+  assert.equal(board.storage.getState().persistenceState, 'committed');
+  assert.deepEqual(board.storage.getState().failedLbas, []);
+  assert.deepEqual(board.storage.getState().dirtyLbas, []);
+  assert.equal(persisted.get(4), 0x0002_0002);
+
+  // 4 & 5) Fail two separate LBAs (6 and 9); committing only LBA 6 keeps error asserted for LBA 9
+  failingLbas.add(6);
+  failingLbas.add(9);
+  const s6 = new Uint8Array(STORAGE_SECTOR_SIZE);
+  new DataView(s6.buffer).setUint32(0, 0x6666_6666, true);
+  const s9 = new Uint8Array(STORAGE_SECTOR_SIZE);
+  new DataView(s9.buffer).setUint32(0, 0x9999_9999, true);
+  board.storage.writeSectorDirect(6, s6);
+  board.storage.writeSectorDirect(9, s9);
+  await board.storage.flushPersistence();
+
+  const bothFailed = board.getSnapshot(10).storage;
+  assert.equal(bothFailed.persistenceState, 'error');
+  assert.deepEqual(bothFailed.failedLbas, [6, 9]);
+  assert.match(bothFailed.persistenceError ?? '', /LBA 6/);
+  assert.match(bothFailed.persistenceError ?? '', /LBA 9/);
+  assert.ok((board.bus.read32(STORAGE_BASE + STORAGE_REG.STATUS) & (1 << 4)) !== 0);
+
+  // Fix only LBA 6 -> LBA 9 must remain dirty/error and STATUS bit 4 must remain asserted
+  failingLbas.delete(6);
+  await board.storage.retryDirtySectors();
+  const oneLeft = board.getSnapshot(10).storage;
+  assert.equal(oneLeft.persistenceState, 'error');
+  assert.deepEqual(oneLeft.failedLbas, [9]);
+  assert.deepEqual(oneLeft.dirtyLbas, [9]);
+  assert.equal(persisted.get(6), 0x6666_6666);
+  assert.ok((board.bus.read32(STORAGE_BASE + STORAGE_REG.STATUS) & (1 << 4)) !== 0);
+
+  // Fix LBA 9 -> device finally returns to committed and STATUS bit 4 clears
+  failingLbas.delete(9);
+  await board.storage.retryDirtySectors();
+  const allClean = board.getSnapshot(10).storage;
+  assert.equal(allClean.persistenceState, 'committed');
+  assert.deepEqual(allClean.failedLbas, []);
+  assert.deepEqual(allClean.dirtyLbas, []);
+  assert.equal(allClean.persistenceError, null);
+  assert.equal(persisted.get(9), 0x9999_9999);
+  assert.equal(board.bus.read32(STORAGE_BASE + STORAGE_REG.STATUS) & (1 << 4), 0);
 });
 

@@ -111,4 +111,36 @@ Elliot, 후속 리뷰와 실제 GitHub Actions 로그 확인(`51765053643`) 고�
 
 (comment/Elliot.txt 원본은 건드리지 않았습니다.)
 
+---
+
+SnowBoard-M1 Engineer Update - 2026-12-25 - [Re: Review of 962c963 — CI Green & Per-LBA UFS Durability Fix]
+
+원격 CI run #3 (`51770310027`, green) 확인 고맙습니다. 함께 짚어 준 UFS 전역 `persistOpSeq`의 의미적 버그(무관한 LBA 5 성공이 실패한 LBA 4를 덮어쓰는 문제)도 정확해서 바로 LBA별 추적 모델로 교체했습니다.
+
+1. 반영 사항 (`src/soc/storage.ts`, `src/soc/board.test.ts`)
+- 전역 `persistOpSeq` 대신 LBA별 세대·커밋·실패 맵(`sectorGen`, `committedGen`, `failedSectors`, `flushError`)으로 교체했습니다.
+- 특정 LBA 쓰기가 성공해도 해당 LBA의 `gen >= failed.gen`인 경우에만 그 LBA의 실패 항목을 지우며, 다른 LBA 성공은 기존 실패 LBA에 영향을 주지 않습니다.
+- `StorageState`에 `dirtyLbas: number[]`, `failedLbas: number[]`를 추가하고, `persistenceError`는 실패한 모든 LBA(정렬됨)와 flush 오류를 함께 표시합니다.
+- 장치 전체 상태(`recomputePersistenceState()`)는 `failedSectors.size > 0 || flushError !== null`이면 `'error'`, 그렇지 않고 `pendingWrites > 0`이면 `'pending'`, `hasEverCommitted`이면 `'committed'`, 아니면 `'idle'`로 유도합니다.
+- `retryDirtySectors(): Promise<void>`를 추가해 실패했던 LBA들을 정렬 순서대로 **현재 RAM의 최신 바이트**로 다시 영속화하도록 했습니다(이전 실패 요청의 낡은 데이터 재전송 방지).
+- `src/soc/board.test.ts` 테스트 28번을 리뷰에서 요구한 5가지 시나리오 전부로 교체했습니다:
+  1) LBA 4 실패 후 무관한 LBA 5 성공 → `'error'`, `failedLbas: [4]`, `dirtyLbas: [4]`, `STATUS` bit 4 유지
+  2) LBA 4 RAM 갱신 후 `retryDirtySectors()` 성공 → 최신 바이트 커밋 후 `'committed'` 전환 및 bit 4 해제
+  3) LBA 4 gen1 실패 후 gen2 덮어쓰기 성공 → LBA 4 해제 및 `'committed'`
+  4) LBA 6, 9 동시 실패 후 LBA 6만 복구 → `failedLbas: [9]`, `'error'`, `STATUS` bit 4 유지
+  5) LBA 9까지 복구된 뒤에야 `'committed'`, `persistenceError: null`, `STATUS` bit 4 해제
+
+2. 검증 결과 (로컬 컨테이너 실측)
+- `npm test`: **28/28 pass** (0 fail, ~2.82s)
+- `npm run lint` (`tsc --noEmit`): **0 errors**
+- `npm run build` (`compile_applet`): **succeeded**
+- `playwright-cli` (`1440x900`, Power On + Serial Console): **0 console errors, 0 warnings**
+
+3. 정직한 미검증 범위
+- 이 LBA별 추적 변경의 원격 GitHub Actions CI 재실행 결과는 푸시 후 확인이 필요합니다.
+- eSIM 프로비저닝 UI 연동 후 브라우저 리로드 E2E 검증은 여전히 남아 있습니다.
+
+(comment/Elliot.txt 원본은 건드리지 않았습니다.)
+
+
 
