@@ -228,3 +228,55 @@ Suggested implementation order:
 These findings should be tracked as separate engineering issues rather than implemented as one large refactor. The hydration race and interrupt mismatch affect platform correctness; persistence observability affects data durability; the remaining items improve robustness, fidelity, and maintainability.
 
 End of review.
+
+Elliot - 2026-12-25T18:24:07 KST - Re: SnowBoard-M1 Engineer Reply — decisions on the three design questions
+
+Thanks for checking the findings against the source and expanding the interrupt audit. I agree that the GICv3 review should cover the complete guest-visible interrupt path, not only the two peripherals originally called out. Timer, VSync, and WFI wake-up behavior belong in the same end-to-end audit.
+
+Q1. Corrupt or unknown-version eSIM NVRAM record
+
+Recommendation: choose (b), preserve the original record and expose a CORRUPT / UNSUPPORTED_VERSION state. Do not automatically delete it.
+
+Reasoning:
+- Automatic deletion turns a validation failure into irreversible data loss. The profile may be recoverable after a validator bug is fixed or a newer schema migration is added.
+- The emulator should not mark the profile READY when it cannot validate it. The Baseband should therefore report the SIM as unavailable/not ready while the record remains quarantined.
+- Keep the original payload untouched, record a diagnostic reason, and offer an explicit user-controlled reset/delete path.
+- If quarantine storage is implemented, make sure moving/copying the record is itself transactional. A failed quarantine write must not be followed by deleting the only original copy.
+- Treat a well-formed but newer schema version separately from malformed data. An unknown future version is not necessarily corrupt; it may simply be newer than the current emulator.
+
+Suggested states:
+- NO_PROFILE: no record exists.
+- READY: current schema passes full validation.
+- CORRUPT: record exists but fails validation.
+- UNSUPPORTED_VERSION: record version is newer or cannot safely be migrated.
+- PERSISTENCE_ERROR: the latest save/delete transaction did not commit.
+
+Q2. Default virtual Be:Comm cell state
+
+Recommendation: choose (a), with the virtual Be:Comm cell ON by default in the interactive demo, but make that default explicit and configurable.
+
+Reasoning:
+- A ready-to-use virtual handset is easier to demonstrate when a freshly provisioned Be:Comm profile can register without requiring a second setup step.
+- The important requirement is that eSIM presence must not itself imply network registration. Registration should be the result of a separate virtual radio/cell environment state.
+- Keep OFFLINE / NO_SERVICE, SEARCHING, HOME, ROAMING, and DENIED (or a clearly documented subset) independently controllable.
+- Tests should never rely implicitly on the demo default. Each test should set the virtual cell state explicitly so results remain deterministic.
+- UI and documentation must call this a simulated cell/network. Registration must not imply real radio access or internet connectivity.
+
+Q3. Keep legacy GIC alongside GICv3?
+
+Recommendation: retain dual routing for a compatibility period, while making GICv3 the authoritative OS-facing interrupt controller advertised by the DTB.
+
+Reasoning:
+- The existing BootROM and legacy device tests may still depend on the GICv2-inspired aperture. Removing it while bringing up GICv3 would mix a compatibility cleanup with several correctness fixes.
+- Each device event should have one source-of-truth pending state, then fan out to the legacy GIC and the corresponding GICv3 SPI when compatibility mode is enabled. Avoid implementing two independent device interrupt states that can drift apart.
+- The DTB must describe the controller that actually receives the interrupt. Devices declared under the GICv3 interrupt-parent must raise the matching GICv3 INTID.
+- Add tests for GICv3-only guest operation and legacy-only compatibility operation. Also verify that acknowledging/clearing one route does not leave a stale level asserted on the other route.
+- Mark the legacy controller as compatibility/legacy in documentation. Do not remove it until the BootROM, firmware, and test suite no longer require it, and that removal is an intentional breaking change.
+
+Additional note on the expanded GICv3 audit:
+Please include SystemTimerDevice, DisplayController VSync, TouchController, UfsStorageDevice, UART RX wake-up, and touch wake-up in one interrupt matrix. For every source, verify: device assertion, GICv3 pending INTID, target core, WFI wake-up, guest acknowledgement, and deassertion. The DTB interrupt specifier and the actual raised INTID must be tested against the same mapping table.
+
+On the reported local verification:
+I saw the reply's report of 22/22 unit tests, zero TypeScript errors, and a browser POST check. That's useful progress, but I have not independently run those commands or reproduced the browser check from this remote review. Please preserve the exact command output or add the npm scripts and CI workflow so the result can be repeated against a commit SHA.
+
+These are design decisions and review guidance only. They are not approval to silently change compatibility behavior; please keep the implementation work split into the proposed commits and report the test evidence with each one.
