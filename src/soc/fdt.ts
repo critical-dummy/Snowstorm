@@ -327,6 +327,9 @@ export function buildSnowBoardDtb(
     { name: 'ufs@10005000', compat: 'snowboard,ufs-v1', addr: STORAGE_BASE, size: STORAGE_SIZE, spiIntid: SPI_INTID.STORAGE },
     { name: 'baseband@10006000', compat: 'becomm,baseband-virtual-v1', addr: BASEBAND_BASE, size: BASEBAND_SIZE, spiIntid: SPI_INTID.BASEBAND },
     { name: 'esim@10007000', compat: 'becomm,esim-virtual-v1', addr: ESIM_BASE, size: ESIM_SIZE, spiIntid: null },
+    { name: 'wifi@10008000', compat: 'snowboard,wifi-virtual-v1', addr: WIFI_BASE, size: WIFI_SIZE, spiIntid: SPI_INTID.WIFI },
+    { name: 'audio@10009000', compat: 'snowboard,audio-i2s-v1', addr: AUDIO_BASE, size: AUDIO_SIZE, spiIntid: SPI_INTID.AUDIO },
+    { name: 'sensor@1000a000', compat: 'snowboard,sensor-hub-v1', addr: SENSOR_BASE, size: SENSOR_SIZE, spiIntid: SPI_INTID.SENSOR },
   ];
   for (const p of onlinePeriphs) {
     b.beginNode(p.name);
@@ -336,20 +339,6 @@ export function buildSnowBoardDtb(
       b.propU32Array('interrupts', spiSpecFromIntid(p.spiIntid, 4));
     }
     b.propString('status', 'okay');
-    b.endNode();
-  }
-
-  // Explicitly unpopulated / unimplemented chips — status = "disabled" (never faked!)
-  const disabledPeriphs = [
-    { name: 'wifi@10008000', compat: 'snowboard,wifi-v1', addr: WIFI_BASE, size: WIFI_SIZE },
-    { name: 'audio@10009000', compat: 'snowboard,audio-v1', addr: AUDIO_BASE, size: AUDIO_SIZE },
-    { name: 'sensor@1000a000', compat: 'snowboard,sensor-hub-v1', addr: SENSOR_BASE, size: SENSOR_SIZE },
-  ];
-  for (const p of disabledPeriphs) {
-    b.beginNode(p.name);
-    b.propString('compatible', p.compat);
-    b.propReg64(p.addr, p.size);
-    b.propString('status', 'disabled');
     b.endNode();
   }
 

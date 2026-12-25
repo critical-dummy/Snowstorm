@@ -106,10 +106,11 @@
 
 ---
 
-## Phase 5 — Wi-Fi (`0x1000_8000`), Audio (`0x1000_9000`), Sensor Hub (`0x1000_A000`)
-- **Wi-Fi**: 전원/펌웨어 로드 상태 머신(펌웨어 미로드 시 실제 타임아웃 반환) + 스캔/연결 레지스터(필요 시 별도 가상 AP 목록).
-- **Audio**: PCM 링 버퍼 DMA → Web Worker에서 메인 스레드 `AudioWorklet`으로 실제 샘플 전송.
-- **Sensor Hub**: FIFO + IRQ 기반 IMU/근접/조도 데이터 스트리밍.
+## Phase 5 — Wi-Fi (`0x1000_8000`), Audio (`0x1000_9000`), Sensor Hub (`0x1000_A000`) (완료 ✅)
+- [x] **Wi-Fi / WLAN (`wifi.ts`, `SPI 6 / IRQ 7`)**: `POWER_OFF -> IDLE -> SCANNING -> AUTHENTICATING -> CONNECTED` 상태 머신, 가상 AP 스캔 버퍼(`SCAN_BUF`), 쓰기 전용 PSK 검증(`AUTH_FAILED` IRQ), IP 임대 레지스터, 브라우저 실제 `navigator.onLine` / `online`/`offline` 기반 Link Down 연동.
+- [x] **Audio Codec & I2S PCM DSP (`audio.ts`, `useAudioOutput.ts`, `SPI 7 / IRQ 8`)**: RAM 링 버퍼(`0x01E0_0000`) 16-bit PCM DMA → 제로카피 `AUDIO_PCM` → Web Audio API(`AudioBufferSourceNode`) 실제 소리 출력, 44.1/48kHz·볼륨·음소거·언더런 IRQ, `AUDIO_SUSPENDED` 정직 반영, BootROM POST 1 kHz 사인파 부팅 차임 검증.
+- [x] **Sensor Hub (`sensor.ts`, `useSensorBridge.ts`, `SPI 8 / IRQ 9`)**: `×1000` 고정소수점 3축 가속도·자이로·방향, 실제 `DeviceMotionEvent`/`DeviceOrientationEvent`/`AmbientLightSensor` 브릿지 + PC 데스크톱 `Z=+9.81 m/s²` 기준선(`DESKTOP_BASELINE`), ALS/근접 임계값 IRQ.
+- [x] **완료 기준**: DTB `disabled` 노드 0개, BootROM POST `0 faults`, 11-SPI GICv3 매트릭스 포함 단위 테스트 **31/31 통과**, `tsc --noEmit` 0 에러, `compile_applet` 및 라이브 브라우저 검증 통과.
 
 ---
 

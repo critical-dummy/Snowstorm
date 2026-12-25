@@ -276,5 +276,28 @@
 - **리뷰 & 원격 검증 결과**: Elliot 리뷰 **PASS** (P1/P2 차단 결함 0건), 원격 GitHub Actions **CI run #5 (`51780669364`, commit `99b70a7`) SUCCESS** (`npm ci`, `npm run lint`, `npm test` 28/28, `npm run build`).
 - **비차단 후속 메모**: (1) `retryDirtySectors()` Worker/UI 복구 액션 연결 여부, (2) eSIM 프로비저닝 UI 연동 후 브라우저 리로드 E2E, (3) `actions/checkout@v4`·`actions/setup-node@v4` Node 20 경고 향후 버전 확인, (4) `STORAGE_CMD.FLUSH` 지속성 보장 계약 및 `onFlush` 훅 연결 명확화.
 
+---
 
+## 11. 하드웨어 100% 온라인 완결 — Wi-Fi / Audio I2S PCM / Sensor Hub (2026-12-25)
 
+기존에 `DEV_NOT_IMPLEMENTED`로 격리되어 있던 마지막 3개 칩셋이 모두 실제 MMIO 레지스터, GICv3/레거시 GIC 이중 인터럽트, 브라우저 네이티브 API 브릿지와 함께 `ONLINE`으로 전환되었다.
+
+### 11.1 Wi-Fi / WLAN Controller (`0x1000_8000`, `ID=0x574C414E "WLAN"`, `SPI 6 / INTID 38`, `IRQ 7`)
+- **상태 머신**: `POWER_OFF(0) -> IDLE(1) -> SCANNING(2) -> AUTHENTICATING(3) -> CONNECTED(4)`.
+- **스캔 버퍼 & 인증**: `SCAN_DELAY` 카운트다운 후 `SCAN_DONE` IRQ와 함께 `SCAN_BUF`(`0x100..0x2FF`, 64B × 8)에 가상 AP 3종(`SnowBoard-Lab-5G` WPA3 ch36, `BeComm-Hotspot` WPA2 ch6, `Cafe-Guest-Open` Open ch1)을 적재한다. `PSK_BUF`(`0xA0..0xDF`)는 **쓰기 전용**(읽기 항상 `0`, 연결 시도 직후 즉시 0 초기화)이며 오입력 시 `LAST_ERR=AUTH_FAILED(4)` + `INT.AUTH_FAILED`, 일치 시 `CONNECTED` + IP 임대 레지스터(`192.168.42.100`/`255.255.255.0`/`192.168.42.1`/`1.1.1.1`) 활성화.
+- **실제 호스트 네트워크 연동**: 브라우저 `navigator.onLine` 및 `online`/`offline` 이벤트를 Worker(`WIFI_HOST_LINK`)로 실시간 전달한다. 오프라인 시 `STATUS.HOST_ONLINE=0`, `LINK_UP=0`, `IP_VALID=0`, IP 레지스터 `0`, `LAST_ERR=HOST_OFFLINE`, `INT.LINK_DOWN` IRQ가 발생한다.
+- **정직한 경계**: AP 목록/PSK 검증/IP 임대는 가상(`snowboard,wifi-virtual-v1`)이며, 외부 라우팅 링크 상태만 실제 `navigator.onLine`을 따른다.
+
+### 11.2 Audio Codec & I2S PCM DSP (`0x1000_9000`, `ID=0x41554431 "AUD1"`, `SPI 7 / INTID 39`, `IRQ 8`)
+- **실제 Web Audio API 출력 파이프라인**: System RAM 링 버퍼(`AUDIO_RING_ADDR = 0x01E0_0000`, DTB 직전 1 MiB 영역)에서 16-bit signed LE PCM 샘플을 DMA로 읽어 `Float32Array` 제로카피 `Transferable`(`AUDIO_PCM`)로 메인 스레드 `useAudioOutput`(`AudioBufferSourceNode` 스케줄러)에 전달해 실제 스피커로 출력한다(CSP/비권장 API 이슈가 있는 `ScriptProcessorNode`/blob `AudioWorklet` 미사용).
+- **하드웨어 레지스터**: `SAMPLE_RATE`(`44100`/`48000`, 이외 거부), `BIT_DEPTH`(`16`), `CHANNELS`(`1`/`2`), `VOLUME`(`0..100`), `CTRL.MUTE`/`LOOP`, `RING_ADDR`/`RING_SIZE`/`WRITE_PTR`/`READ_PTR`/`AVAIL_BYTES`/`FRAMES_PLAYED`/`UNDERRUN_CNT`/`WATERMARK`, `INT.UNDERRUN`/`LOW_WATERMARK`/`HOST_STATE_CHANGE`.
+- **정직한 자동재생 상태**: `HOST_STATE`(`0=UNAVAILABLE`, `1=SUSPENDED`, `2=RUNNING`, `3=CLOSED`) 및 `STATUS.AUDIO_SUSPENDED`(bit 3)를 실시간 반영한다. BootROM POST는 실제 48샘플 1 kHz 사인파 LUT를 RAM에 10회 반복(960B, 10 ms @ 48 kHz) 적재하고 DMA 재생을 시작해 실제 호스트 상태(`running` / `AUDIO_SUSPENDED` / `unavailable`)를 UART0에 출력한다.
+
+### 11.3 Sensor Hub — IMU / ALS / Proximity (`0x1000_A000`, `ID=0x534E5331 "SNS1"`, `SPI 8 / INTID 40`, `IRQ 9`)
+- **고정소수점(`× 1000`) 레지스터**: 3축 `ACCEL_X/Y/Z`(m/s²), `GYRO_X/Y/Z`(deg/s), `ORIENT_ALPHA/BETA/GAMMA`(deg), `ALS_LUX`/`ALS_LOW_THR`/`ALS_HIGH_THR`, `PROXIMITY`(`0`/`1`)/`PROX_THR`, `INT.ALS_LOW`/`ALS_HIGH`/`PROX_NEAR`/`MOTION_UPDATE`.
+- **실제 센서 브릿지**: 메인 스레드 `useSensorBridge`가 `DeviceMotionEvent`, `DeviceOrientationEvent`, 지원 시 `AmbientLightSensor` 이벤트를 Worker(`SENSOR_INPUT`)로 전달(`DATA_SOURCE=1 HOST_SENSOR`). 센서가 없는 PC 데스크톱 환경에서는 정직하게 `DATA_SOURCE=0 DESKTOP_BASELINE`과 중력 벡터 `ACCEL_Z=+9810` (`+9.81 m/s²`)을 유지하며, 단위 테스트/검증용 주입(`source: 'test'`, `DATA_SOURCE=2 TEST_INJECTED`)을 구분한다.
+
+### 11.4 검증 결과
+- `npm test`: **31/31 통과** (기존 격리/DTB/POST 테스트 갱신 + 11-SPI GICv3/DTB 매트릭스 확장 + Wi-Fi/Audio/Sensor Hub 전용 테스트 3종 추가).
+- `tsc --noEmit` 0 에러, `compile_applet` 빌드 성공.
+- Playwright 라이브 브라우저(`1440×900`): `Power On` 클릭 후 `SharedArrayBuffer · 0 faults`, 콘솔 `Errors: 0, Warnings: 0`, BootROM POST에서 Wi-Fi/Audio(`host=running`)/Sensor Hub 전 항목 통과 확인.

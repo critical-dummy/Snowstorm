@@ -16,11 +16,12 @@
  *   0x1000_5000 ~ 0x1000_5FFF : UFS Block Storage (ONLINE)
  *   0x1000_6000 ~ 0x1000_6FFF : Be:Comm Baseband Modem (ONLINE, 3GPP TS 27.007 AT)
  *   0x1000_7000 ~ 0x1000_7FFF : Be:Comm eSIM Secure Element / NVRAM (ONLINE)
- *   0x1000_8000 ~ 0x1000_8FFF : Wi-Fi / WLAN (NOT_IMPLEMENTED -> BUS_FAULT)
- *   0x1000_9000 ~ 0x1000_9FFF : Audio Controller (NOT_IMPLEMENTED -> BUS_FAULT)
- *   0x1000_A000 ~ 0x1000_AFFF : Sensor Hub (NOT_IMPLEMENTED -> BUS_FAULT)
+ *   0x1000_8000 ~ 0x1000_8FFF : Wi-Fi / WLAN Controller (ONLINE, virtual AP + navigator.onLine)
+ *   0x1000_9000 ~ 0x1000_9FFF : Audio Codec & I2S PCM DSP (ONLINE, RAM DMA + Web Audio)
+ *   0x1000_A000 ~ 0x1000_AFFF : Sensor Hub (ONLINE, IMU / ALS / Proximity)
  */
 
+import { AudioDevice } from './audio';
 import { BasebandModemDevice } from './baseband';
 import { BatteryDevice } from './battery';
 import { DisplayController } from './display';
@@ -84,12 +85,14 @@ import {
 } from './memoryMap';
 import { PmicDevice } from './pmic';
 import { RtcDevice } from './rtc';
+import { SensorHubDevice } from './sensor';
 import { UfsStorageDevice } from './storage';
 import { SystemTimerDevice } from './timer';
 import { TouchController } from './touch';
 import { Uart0Device } from './uart';
 import { VirtioBlkDevice, VirtioConsoleDevice } from './virtio';
 import { WatchdogDevice } from './watchdog';
+import { WifiDevice } from './wifi';
 
 interface DeviceMeta {
   id: DeviceId;
@@ -133,6 +136,9 @@ export class SystemBus {
   public readonly virtioConsole: VirtioConsoleDevice;
   public readonly baseband: BasebandModemDevice;
   public readonly esim: EsimSecureElement;
+  public readonly wifi: WifiDevice;
+  public readonly audio: AudioDevice;
+  public readonly sensor: SensorHubDevice;
 
   private readonly devices: Record<DeviceId, DeviceMeta>;
   private readonly trace: BusTraceEntry[] = [];
@@ -160,6 +166,9 @@ export class SystemBus {
     virtioConsole: VirtioConsoleDevice;
     baseband: BasebandModemDevice;
     esim: EsimSecureElement;
+    wifi: WifiDevice;
+    audio: AudioDevice;
+    sensor: SensorHubDevice;
     onFault?: (fault: BusFault) => void;
   }) {
     if (options.buffer) {
@@ -192,6 +201,9 @@ export class SystemBus {
     this.virtioConsole = options.virtioConsole;
     this.baseband = options.baseband;
     this.esim = options.esim;
+    this.wifi = options.wifi;
+    this.audio = options.audio;
+    this.sensor = options.sensor;
     this.onFault = options.onFault;
 
     this.devices = {
@@ -455,53 +467,47 @@ export class SystemBus {
       wifi: {
         id: 'wifi',
         name: 'Wi-Fi / WLAN',
-        subsystem: '802.11 Wireless MAC/PHY',
+        subsystem: '802.11 Virtual MAC + Host Link Bridge',
         base: WIFI_BASE,
         size: WIFI_SIZE,
-        state: 'NOT_IMPLEMENTED',
-        implemented: false,
+        state: 'ONLINE',
+        implemented: true,
         readCount: 0,
         writeCount: 0,
         faultCount: 0,
         lastAccessAddr: null,
         lastFaultMsg: null,
-        detail: 'WLAN RF chipset not implemented on rev M1',
-        unimplementedFaultCode: BusFaultCode.DEV_NOT_IMPLEMENTED,
-        unimplementedReason: 'Wi-Fi/WLAN chipset absent — bus returned 0xFFFFFFFF',
+        detail: 'Virtual AP scan/PSK auth · real navigator.onLine · GICv3 SPI 6 / IRQ 7',
       },
       audio: {
         id: 'audio',
         name: 'Audio Controller',
-        subsystem: 'I2S / Codec DSP Engine',
+        subsystem: 'I2S 16-bit PCM DMA + Web Audio API',
         base: AUDIO_BASE,
         size: AUDIO_SIZE,
-        state: 'NOT_IMPLEMENTED',
-        implemented: false,
+        state: 'ONLINE',
+        implemented: true,
         readCount: 0,
         writeCount: 0,
         faultCount: 0,
         lastAccessAddr: null,
         lastFaultMsg: null,
-        detail: 'Audio DSP/DAC not implemented on rev M1',
-        unimplementedFaultCode: BusFaultCode.DEV_NOT_IMPLEMENTED,
-        unimplementedReason: 'Audio controller absent — bus returned 0xFFFFFFFF',
+        detail: '44.1/48 kHz RAM ring DMA · honest host state · GICv3 SPI 7 / IRQ 8',
       },
       sensor: {
         id: 'sensor',
         name: 'Sensor Hub',
-        subsystem: 'IMU / Accelerometer / Proximity Hub',
+        subsystem: 'IMU / ALS / Proximity Hub',
         base: SENSOR_BASE,
         size: SENSOR_SIZE,
-        state: 'NOT_IMPLEMENTED',
-        implemented: false,
+        state: 'ONLINE',
+        implemented: true,
         readCount: 0,
         writeCount: 0,
         faultCount: 0,
         lastAccessAddr: null,
         lastFaultMsg: null,
-        detail: 'Sensor hub MCU not implemented on rev M1',
-        unimplementedFaultCode: BusFaultCode.DEV_NOT_IMPLEMENTED,
-        unimplementedReason: 'Sensor Hub absent — bus returned 0xFFFFFFFF',
+        detail: 'Live DeviceMotion or Z=+9.81 m/s2 baseline · GICv3 SPI 8 / IRQ 9',
       },
     };
   }
@@ -563,6 +569,9 @@ export class SystemBus {
     this.virtioConsole.reset();
     this.esim.reset(false); // Preserve non-volatile eUICC profile across power cycles
     this.baseband.reset();
+    this.wifi.reset(true);
+    this.audio.reset(true);
+    this.sensor.reset();
   }
 
   public getDeviceSnapshots(): DeviceSnapshot[] {
@@ -768,6 +777,12 @@ export class SystemBus {
       return this.esim.read8(addr - ESIM_BASE);
     }
 
+    if (dev.id === 'wifi') {
+      dev.readCount += 1;
+      dev.lastAccessAddr = addr;
+      return this.wifi.read8(addr - WIFI_BASE);
+    }
+
     const aligned = addr & ~3;
     const shift = (addr & 3) * 8;
     const word = this.read32(aligned, 'READ', recordTrace);
@@ -841,6 +856,13 @@ export class SystemBus {
       dev.writeCount += 1;
       dev.lastAccessAddr = addr;
       this.esim.write8(addr - ESIM_BASE, byte);
+      return;
+    }
+
+    if (dev.id === 'wifi') {
+      dev.writeCount += 1;
+      dev.lastAccessAddr = addr;
+      this.wifi.write8(addr - WIFI_BASE, byte);
       return;
     }
 
@@ -968,6 +990,15 @@ export class SystemBus {
         break;
       case 'esim':
         value = this.esim.read32(offset) >>> 0;
+        break;
+      case 'wifi':
+        value = this.wifi.read32(offset) >>> 0;
+        break;
+      case 'audio':
+        value = this.audio.read32(offset) >>> 0;
+        break;
+      case 'sensor':
+        value = this.sensor.read32(offset) >>> 0;
         break;
     }
 
@@ -1119,6 +1150,15 @@ export class SystemBus {
         break;
       case 'esim':
         this.esim.write32(offset, val);
+        break;
+      case 'wifi':
+        this.wifi.write32(offset, val);
+        break;
+      case 'audio':
+        this.audio.write32(offset, val);
+        break;
+      case 'sensor':
+        this.sensor.write32(offset, val);
         break;
     }
 

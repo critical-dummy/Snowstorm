@@ -18,7 +18,8 @@ export function shouldHydrateForCommand(cmd: { type: string }): boolean {
     cmd.type === 'POWER_ON' ||
     cmd.type === 'STEP' ||
     cmd.type === 'HARD_RESET' ||
-    cmd.type === 'PROBE'
+    cmd.type === 'PROBE' ||
+    cmd.type === 'OS_CMD'
   );
 }
 

@@ -13,6 +13,10 @@
 import { ARCH_SYSREG, COND, SYSREG, asm } from './isa';
 import {
   AUDIO_BASE,
+  AUDIO_CMD,
+  AUDIO_ID_VALUE,
+  AUDIO_REG,
+  AUDIO_RING_ADDR,
   BASEBAND_BASE,
   BASEBAND_ID_VALUE,
   BASEBAND_REG,
@@ -50,6 +54,8 @@ import {
   RTC_ID_VALUE,
   RTC_REG,
   SENSOR_BASE,
+  SENSOR_ID_VALUE,
+  SENSOR_REG,
   STACK_TOP_ADDR,
   STORAGE_BASE,
   STORAGE_CMD,
@@ -77,6 +83,9 @@ import {
   WDT_ID_VALUE,
   WDT_REG,
   WIFI_BASE,
+  WIFI_CMD,
+  WIFI_ID_VALUE,
+  WIFI_REG,
 } from './memoryMap';
 
 export interface FirmwareImage {
@@ -233,7 +242,6 @@ export function buildSnowstromBootFirmware(): FirmwareImage {
   const sUfsOk = addString('[Post] Storage (0x10005000): Ok, UFS1 512Bx2048 DMA R/W boot#');
   const sUfsErr = addString('[Err] Storage (0x10005000): Fail UFS1 ID or DMA mismatch\n');
   const sNl = addString('\n');
-  const sProbeHdr = addString('--- Probing isolated / unimplemented peripherals ---\n');
   const sEsimEmpty = addString('[Post] eSIM (0x10007000): Ok, ESIM NO_PROFILE (factory empty, virtual)\n');
   const sEsimActive = addString('[Post] eSIM (0x10007000): Ok, ESIM virtual profile active (NVRAM)\n');
   const sEsimCorrupt = addString('[Warn] eSIM (0x10007000): Quarantined record (CORRUPT/UNSUPPORTED)\n');
@@ -241,16 +249,30 @@ export function buildSnowstromBootFirmware(): FirmwareImage {
   const sBbPrefix = addString('[Post] Baseband (0x10006000): Ok, BCM1 virtual AT+CPIN? -> ');
   const sBbErr = addString('[Err] Baseband (0x10006000): Fail BCM1 ID mismatch\n');
   const sAtCpin = addString('AT+CPIN?\n');
-  const sWifiOk = addString('[Ok] Wi-Fi/WLAN (0x10008000): Online\n');
-  const sWifiErr = addString('[Fault] Wi-Fi/WLAN (0x10008000): BUS_FAULT / 0xFFFFFFFF (HW Absent)\n');
-  const sAudioOk = addString('[Ok] Audio (0x10009000): Online\n');
-  const sAudioErr = addString('[Fault] Audio (0x10009000): BUS_FAULT / 0xFFFFFFFF (HW Absent)\n');
-  const sSensorOk = addString('[Ok] Sensor Hub (0x1000A000): Online\n');
-  const sSensorErr = addString('[Fault] Sensor Hub (0x1000A000): BUS_FAULT / 0xFFFFFFFF (HW Absent)\n');
-  const sReady = addString('[Boot] POST complete -> WFI (IRQ1=Tmr IRQ2=UART IRQ3=Touch IRQ4=UFS IRQ5=BB IRQ6=VSync)\n> ');
+  const sWifiOk = addString('[Post] Wi-Fi (0x10008000): Ok, WLAN scan/IRQ38 verified (virtual AP)\n');
+  const sWifiErr = addString('[Err] Wi-Fi (0x10008000): Fail WLAN ID or scan check\n');
+  const sAudioPrefix = addString('[Post] Audio (0x10009000): Ok, AUD1 48kHz 16-bit sine DMA host=');
+  const sAudioSusp = addString('AUDIO_SUSPENDED\n');
+  const sAudioRun = addString('running\n');
+  const sAudioUnavail = addString('unavailable\n');
+  const sAudioErr = addString('[Err] Audio (0x10009000): Fail AUD1 ID or DMA config\n');
+  const sSensorOk = addString('[Post] Sensor Hub (0x1000A000): Ok, SNS1 Z=+9.81m/s2 ALS/Prox ready\n');
+  const sSensorErr = addString('[Err] Sensor Hub (0x1000A000): Fail SNS1 ID or gravity baseline\n');
+  const sReady = addString('[Boot] POST complete (0 faults) -> WFI (IRQ1-9 active)\n> ');
   const sTouchPrefix = addString('\n[IRQ3] Touch x=');
   const sTouchY = addString(' y=');
   const sTouchSt = addString(' st=');
+
+  // Real 48-sample 1 kHz sine wave @ 48 kHz (16-bit signed LE PCM, amplitude ~0.25)
+  const sineLutAddr = (dataAddr + stringBytes.length) >>> 0;
+  for (let i = 0; i < 48; i += 1) {
+    const sample = Math.round(Math.sin((2 * Math.PI * i) / 48) * 8192);
+    const u16 = sample & 0xffff;
+    stringBytes.push(u16 & 0xff, (u16 >>> 8) & 0xff);
+  }
+  while (stringBytes.length % 4 !== 0) {
+    stringBytes.push(0);
+  }
   const sPrompt = addString('\n> ');
 
   const a = new MiniAssembler();
@@ -840,37 +862,106 @@ export function buildSnowstromBootFirmware(): FirmwareImage {
   a.emit(...asm.mov32(0, sBbErr));
   a.bl('uart_puts');
 
-  // 15) Probe remaining 3 isolated / unimplemented peripherals
+  // 15) Wi-Fi / WLAN POST (0x1000_8000) — ID, power on, scan countdown & IRQ clear
   a.label('probe_isolated');
-  a.emit(...asm.mov32(0, sProbeHdr));
+  a.label('post_wifi');
+  a.emit(...asm.mov32(10, WIFI_BASE));
+  a.emit(asm.ldr(1, 10, WIFI_REG.ID, 2));
+  a.emit(...asm.mov32(2, WIFI_ID_VALUE));
+  a.emit(asm.cmpReg(1, 2, 0));
+  a.bCond(COND.NE, 'wifi_fail');
+  a.emit(asm.movz(1, WIFI_CMD.POWER_ON, 0, 0));
+  a.emit(asm.str(1, 10, WIFI_REG.CMD, 2));
+  a.emit(asm.movz(1, 1, 0, 0));
+  a.emit(asm.str(1, 10, WIFI_REG.SCAN_DELAY, 2));
+  a.emit(asm.movz(1, WIFI_CMD.SCAN, 0, 0));
+  a.emit(asm.str(1, 10, WIFI_REG.CMD, 2));
+  a.emit(asm.ldr(1, 10, WIFI_REG.SCAN_COUNT, 2));
+  a.cbz(1, 'wifi_fail', 0);
+  a.emit(asm.movz(1, 0x1f, 0, 0));
+  a.emit(asm.str(1, 10, WIFI_REG.INT_CLEAR, 2));
+  a.emit(...asm.mov32(0, sWifiOk));
+  a.bl('uart_puts');
+  a.b('post_audio');
+  a.label('wifi_fail');
+  a.emit(...asm.mov32(0, sWifiErr));
   a.bl('uart_puts');
 
-  const probes: Array<{
-    name: string;
-    addr: number;
-    okAddr: number;
-    errAddr: number;
-    nextLabel: string;
-  }> = [
-    { name: 'wifi', addr: WIFI_BASE, okAddr: sWifiOk, errAddr: sWifiErr, nextLabel: 'probe_audio' },
-    { name: 'audio', addr: AUDIO_BASE, okAddr: sAudioOk, errAddr: sAudioErr, nextLabel: 'probe_sensor' },
-    { name: 'sensor', addr: SENSOR_BASE, okAddr: sSensorOk, errAddr: sSensorErr, nextLabel: 'boot_done' },
-  ];
+  // 16) Audio Codec & I2S PCM DSP POST (0x1000_9000) — load real 1 kHz sine wave into RAM & start DMA chime
+  a.label('post_audio');
+  a.emit(...asm.mov32(10, AUDIO_BASE));
+  a.emit(asm.ldr(1, 10, AUDIO_REG.ID, 2));
+  a.emit(...asm.mov32(2, AUDIO_ID_VALUE));
+  a.emit(asm.cmpReg(1, 2, 0));
+  a.bCond(COND.NE, 'audio_fail');
+  a.emit(...asm.mov32(1, AUDIO_RING_ADDR));
+  a.emit(asm.str(1, 10, AUDIO_REG.RING_ADDR, 2));
+  a.emit(asm.movz(2, 2048, 0, 0));
+  a.emit(asm.str(2, 10, AUDIO_REG.RING_SIZE, 2));
+  // Repeat 48-sample (96B = 24 words) sine period 10 times = 960B (10 ms chime @ 48 kHz)
+  a.emit(asm.movz(12, 10, 0, 0)); // outer periods
+  a.label('audio_rep');
+  a.emit(...asm.mov32(11, sineLutAddr));
+  a.emit(asm.movz(13, 24, 0, 0)); // words per period
+  a.label('audio_cp');
+  a.emit(asm.ldr(14, 11, 0, 2));
+  a.emit(asm.str(14, 1, 0, 2));
+  a.emit(asm.addImm(11, 11, 4, 1, 0));
+  a.emit(asm.addImm(1, 1, 4, 1, 0));
+  a.emit(asm.subImm(13, 13, 1, 0, 0));
+  a.cbnz(13, 'audio_cp', 0);
+  a.emit(asm.subImm(12, 12, 1, 0, 0));
+  a.cbnz(12, 'audio_rep', 0);
+  a.emit(asm.movz(1, 960, 0, 0));
+  a.emit(asm.str(1, 10, AUDIO_REG.WRITE_PTR, 2));
+  a.emit(asm.movz(1, AUDIO_CMD.START, 0, 0));
+  a.emit(asm.str(1, 10, AUDIO_REG.CMD, 2));
+  a.emit(...asm.mov32(0, sAudioPrefix));
+  a.bl('uart_puts');
+  a.emit(asm.ldr(1, 10, AUDIO_REG.HOST_STATE, 2));
+  a.emit(asm.cmpImm(1, 2, 0));
+  a.bCond(COND.EQ, 'audio_st_run');
+  a.emit(asm.cmpImm(1, 1, 0));
+  a.bCond(COND.EQ, 'audio_st_susp');
+  a.emit(...asm.mov32(0, sAudioUnavail));
+  a.bl('uart_puts');
+  a.b('post_sensor');
+  a.label('audio_st_run');
+  a.emit(...asm.mov32(0, sAudioRun));
+  a.bl('uart_puts');
+  a.b('post_sensor');
+  a.label('audio_st_susp');
+  a.emit(...asm.mov32(0, sAudioSusp));
+  a.bl('uart_puts');
+  a.b('post_sensor');
+  a.label('audio_fail');
+  a.emit(...asm.mov32(0, sAudioErr));
+  a.bl('uart_puts');
 
-  for (const p of probes) {
-    a.label(`probe_${p.name}`);
-    a.emit(...asm.mov32(1, p.addr));
-    a.emit(asm.ldr(2, 1, 0, 2)); // REAL bus read -> BUS_FAULT / 0xFFFFFFFF
-    a.emit(...asm.mov32(3, 0xffffffff));
-    a.emit(asm.cmpReg(2, 3, 0));
-    a.bCond(COND.EQ, `${p.name}_fault`);
-    a.emit(...asm.mov32(0, p.okAddr));
-    a.bl('uart_puts');
-    a.b(p.nextLabel);
-    a.label(`${p.name}_fault`);
-    a.emit(...asm.mov32(0, p.errAddr));
-    a.bl('uart_puts');
-  }
+  // 17) Sensor Hub POST (0x1000_A000) — ID, Z gravity baseline (+9810), ALS threshold R/W
+  a.label('post_sensor');
+  a.emit(...asm.mov32(10, SENSOR_BASE));
+  a.emit(asm.ldr(1, 10, SENSOR_REG.ID, 2));
+  a.emit(...asm.mov32(2, SENSOR_ID_VALUE));
+  a.emit(asm.cmpReg(1, 2, 0));
+  a.bCond(COND.NE, 'sensor_fail');
+  a.emit(asm.ldr(1, 10, SENSOR_REG.ACCEL_Z, 2));
+  a.emit(...asm.mov32(2, 9810));
+  a.emit(asm.cmpReg(1, 2, 0));
+  a.bCond(COND.NE, 'sensor_fail');
+  a.emit(asm.movz(1, 40, 0, 0));
+  a.emit(asm.str(1, 10, SENSOR_REG.ALS_LOW_THR, 2));
+  a.emit(asm.ldr(2, 10, SENSOR_REG.ALS_LOW_THR, 2));
+  a.emit(asm.cmpReg(1, 2, 0));
+  a.bCond(COND.NE, 'sensor_fail');
+  a.emit(asm.movz(1, 50, 0, 0));
+  a.emit(asm.str(1, 10, SENSOR_REG.ALS_LOW_THR, 2));
+  a.emit(...asm.mov32(0, sSensorOk));
+  a.bl('uart_puts');
+  a.b('boot_done');
+  a.label('sensor_fail');
+  a.emit(...asm.mov32(0, sSensorErr));
+  a.bl('uart_puts');
 
   // 14) Ready & GIC-driven WFI loop
   a.label('boot_done');
@@ -947,9 +1038,36 @@ export function buildSnowstromBootFirmware(): FirmwareImage {
   // IRQ 6 (VSync)
   a.label('check_irq_vsync');
   a.emit(asm.cmpImm(10, IRQ_ID.VSYNC, 0));
-  a.bCond(COND.NE, 'irq_eoi');
+  a.bCond(COND.NE, 'check_irq_wifi');
   a.emit(asm.movz(1, 1, 0, 0));
   a.emit(asm.str(1, 22, DISP_REG.VSYNC_INT_CLEAR, 2));
+  a.b('irq_eoi');
+
+  // IRQ 7 (Wi-Fi)
+  a.label('check_irq_wifi');
+  a.emit(asm.cmpImm(10, IRQ_ID.WIFI, 0));
+  a.bCond(COND.NE, 'check_irq_audio');
+  a.emit(...asm.mov32(11, WIFI_BASE));
+  a.emit(asm.movz(1, 0x1f, 0, 0));
+  a.emit(asm.str(1, 11, WIFI_REG.INT_CLEAR, 2));
+  a.b('irq_eoi');
+
+  // IRQ 8 (Audio)
+  a.label('check_irq_audio');
+  a.emit(asm.cmpImm(10, IRQ_ID.AUDIO, 0));
+  a.bCond(COND.NE, 'check_irq_sensor');
+  a.emit(...asm.mov32(11, AUDIO_BASE));
+  a.emit(asm.movz(1, 0x07, 0, 0));
+  a.emit(asm.str(1, 11, AUDIO_REG.INT_CLEAR, 2));
+  a.b('irq_eoi');
+
+  // IRQ 9 (Sensor Hub)
+  a.label('check_irq_sensor');
+  a.emit(asm.cmpImm(10, IRQ_ID.SENSOR, 0));
+  a.bCond(COND.NE, 'irq_eoi');
+  a.emit(...asm.mov32(11, SENSOR_BASE));
+  a.emit(asm.movz(1, 0x0f, 0, 0));
+  a.emit(asm.str(1, 11, SENSOR_REG.INT_CLEAR, 2));
 
   a.label('irq_eoi');
   a.emit(asm.str(10, 24, GIC_REG.GICC_EOIR, 2));

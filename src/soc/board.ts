@@ -3,6 +3,7 @@
  * Pure TypeScript — runs identically inside Web Worker or Node unit tests.
  */
 
+import { AudioDevice, AudioPcmChunk, AudioState } from './audio';
 import { BasebandModemDevice, BasebandState } from './baseband';
 import { BatteryDevice, BatteryTelemetry } from './battery';
 import { SystemBus } from './bus';
@@ -52,12 +53,14 @@ import {
 } from './memoryMap';
 import { PmicDevice } from './pmic';
 import { RtcDevice } from './rtc';
+import { HostSensorSample, SensorHubDevice, SensorHubState } from './sensor';
 import { StorageState, UfsStorageDevice } from './storage';
 import { SystemTimerDevice, TimerState } from './timer';
 import { TouchController, TouchControllerState, TouchEventState } from './touch';
 import { Uart0Device } from './uart';
 import { VirtioBlkDevice, VirtioConsoleDevice } from './virtio';
 import { WatchdogDevice, WatchdogState } from './watchdog';
+import { WifiDevice, WifiState } from './wifi';
 
 export interface DisasmLine {
   addr: number;
@@ -88,6 +91,9 @@ export interface BoardSnapshot {
   storage: StorageState;
   baseband: BasebandState;
   esim: EsimState;
+  wifi: WifiState;
+  audio: AudioState;
+  sensor: SensorHubState;
   virtioBlkRequests: number;
   virtioConsoleTxBytes: number;
   uartStats: { txBytes: number; rxBytes: number; rxPending: number; enabled: boolean };
@@ -134,6 +140,9 @@ export class SnowBoardM1 {
   public readonly virtioConsole: VirtioConsoleDevice;
   public readonly esim: EsimSecureElement;
   public readonly baseband: BasebandModemDevice;
+  public readonly wifi: WifiDevice;
+  public readonly audio: AudioDevice;
+  public readonly sensor: SensorHubDevice;
   public readonly firmware: FirmwareImage;
   public readonly dtb: Uint8Array;
 
@@ -142,12 +151,14 @@ export class SnowBoardM1 {
   private uartLogBuffer = '';
   private onUartChunk?: (chunk: string) => void;
   private onDisplayFlush?: (state: DisplayState, pixels: Uint8ClampedArray) => void;
+  private onAudioPcm?: (chunk: AudioPcmChunk) => void;
   private symbolByAddr = new Map<number, string>();
 
   constructor(options?: {
     buffer?: ArrayBuffer | SharedArrayBuffer;
     onUartChunk?: (chunk: string) => void;
     onDisplayFlush?: (state: DisplayState, pixels: Uint8ClampedArray) => void;
+    onAudioPcm?: (chunk: AudioPcmChunk) => void;
     persistentStorage?: boolean;
     onStorageSectorWrite?: (lba: number, data: Uint8Array) => void | Promise<void>;
     onStorageFlush?: () => void | Promise<void>;
@@ -155,9 +166,12 @@ export class SnowBoardM1 {
     onEsimSave?: (profile: EsimNvramProfile) => void | Promise<void>;
     onEsimClear?: () => void | Promise<void>;
     initialVirtualCellMode?: 'NO_SERVICE' | 'SEARCHING' | 'HOME' | 'ROAMING' | 'DENIED';
+    initialWifiHostOnline?: boolean;
+    initialAudioHostState?: number;
   }) {
     this.onUartChunk = options?.onUartChunk;
     this.onDisplayFlush = options?.onDisplayFlush;
+    this.onAudioPcm = options?.onAudioPcm;
 
     this.gic = new GicDevice((hasPending) => {
       if (hasPending && this.powered && this.cpu.waitingInterrupt) {
@@ -267,6 +281,44 @@ export class SnowBoardM1 {
       this.baseband.onEsimStateChanged();
     });
 
+    this.wifi = new WifiDevice({
+      initialHostOnline: options?.initialWifiHostOnline,
+      onIrqChange: (asserted) => {
+        if (asserted) {
+          this.gic.raiseIrq(IRQ_ID.WIFI);
+          this.gicv3.raiseSpi(SPI_INTID.WIFI);
+        } else {
+          this.gic.clearIrq(IRQ_ID.WIFI);
+          this.gicv3.clearSpi(SPI_INTID.WIFI);
+        }
+      },
+    });
+
+    this.audio = new AudioDevice({
+      initialHostState: options?.initialAudioHostState,
+      onIrqChange: (asserted) => {
+        if (asserted) {
+          this.gic.raiseIrq(IRQ_ID.AUDIO);
+          this.gicv3.raiseSpi(SPI_INTID.AUDIO);
+        } else {
+          this.gic.clearIrq(IRQ_ID.AUDIO);
+          this.gicv3.clearSpi(SPI_INTID.AUDIO);
+        }
+      },
+    });
+
+    this.sensor = new SensorHubDevice({
+      onIrqChange: (asserted) => {
+        if (asserted) {
+          this.gic.raiseIrq(IRQ_ID.SENSOR);
+          this.gicv3.raiseSpi(SPI_INTID.SENSOR);
+        } else {
+          this.gic.clearIrq(IRQ_ID.SENSOR);
+          this.gicv3.clearSpi(SPI_INTID.SENSOR);
+        }
+      },
+    });
+
     this.bus = new SystemBus({
       buffer: options?.buffer,
       pmic: this.pmic,
@@ -285,6 +337,9 @@ export class SnowBoardM1 {
       virtioConsole: this.virtioConsole,
       baseband: this.baseband,
       esim: this.esim,
+      wifi: this.wifi,
+      audio: this.audio,
+      sensor: this.sensor,
     });
 
     this.exclusiveMonitor = new ExclusiveMonitor();
@@ -525,6 +580,7 @@ export class SnowBoardM1 {
     }
 
     let executed = 0;
+    let audioCycles = 0;
     for (let i = 0; i < count; i += 1) {
       let anySecondaryActive = false;
       for (let id = 1; id < this.cores.length; id += 1) {
@@ -539,11 +595,15 @@ export class SnowBoardM1 {
         if (this.gic.hasPendingIrq() || this.gicv3.hasPendingIrq(0)) {
           this.cpu.wakeInterrupt();
         } else if (!anySecondaryActive) {
-          // Advance hardware clock/timer/watchdog/vsync while CPU sleeps in WFI
+          // Advance hardware clock/timer/watchdog/vsync/wifi/audio while CPU sleeps in WFI
           const remaining = count - i;
           this.timer.tick(remaining);
           this.display.tickVsync(remaining);
           this.wdt.tick(remaining);
+          this.wifi.tick(remaining);
+          audioCycles += remaining;
+          this.audio.tick(audioCycles, this.bus.ramBytes, this.onAudioPcm);
+          audioCycles = 0;
           if (!this.gic.hasPendingIrq() && !this.gicv3.hasPendingIrq(0)) {
             break;
           }
@@ -552,12 +612,16 @@ export class SnowBoardM1 {
           this.timer.tick(1);
           this.display.tickVsync(1);
           this.wdt.tick(1);
+          this.wifi.tick(1);
+          audioCycles += 1;
           executed += 1;
           continue;
         }
       }
 
       const ok = this.cpu.step(true);
+      this.wifi.tick(1);
+      audioCycles += 1;
       executed += 1;
       if (!ok) {
         if (this.cpu.halted) {
@@ -575,7 +639,34 @@ export class SnowBoardM1 {
         }
       }
     }
+    if (audioCycles > 0) {
+      this.audio.tick(audioCycles, this.bus.ramBytes, this.onAudioPcm);
+    }
     return executed;
+  }
+
+  public setWifiHostOnline(online: boolean): void {
+    this.wifi.setHostOnline(online);
+    if (this.powered && this.cpu.waitingInterrupt && (this.gic.hasPendingIrq() || this.gicv3.hasPendingIrq(0))) {
+      this.cpu.wakeInterrupt();
+      this.running = true;
+    }
+  }
+
+  public setAudioHostState(stateCode: number): void {
+    this.audio.setHostState(stateCode);
+    if (this.powered && this.cpu.waitingInterrupt && (this.gic.hasPendingIrq() || this.gicv3.hasPendingIrq(0))) {
+      this.cpu.wakeInterrupt();
+      this.running = true;
+    }
+  }
+
+  public updateSensorFromHost(sample: HostSensorSample): void {
+    this.sensor.updateFromHost(sample);
+    if (this.powered && this.cpu.waitingInterrupt && (this.gic.hasPendingIrq() || this.gicv3.hasPendingIrq(0))) {
+      this.cpu.wakeInterrupt();
+      this.running = true;
+    }
   }
 
   public sendUartRx(text: string): number {
@@ -704,6 +795,9 @@ export class SnowBoardM1 {
       storage: this.storage.getState(),
       baseband: this.baseband.getState(),
       esim: this.esim.getState(),
+      wifi: this.wifi.getState(),
+      audio: this.audio.getState(),
+      sensor: this.sensor.getState(),
       virtioBlkRequests: this.virtioBlk.requestsProcessed,
       virtioConsoleTxBytes: this.virtioConsole.txBytes,
       uartStats: this.uart0.getStats(),

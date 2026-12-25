@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { DisplayFramebuffer } from './components/DisplayFramebuffer';
 import { UartConsoleOverlay } from './components/UartConsole';
+import { SnowstromShell } from './components/os/SnowstromShell';
 import {
   Win10ConsoleIcon,
   Win10PauseIcon,
@@ -13,6 +14,7 @@ import { useSnowBoard } from './hooks/useSnowBoard';
 export default function App() {
   const {
     snapshot,
+    osSnapshot,
     uartLog,
     frame,
     workerError,
@@ -25,6 +27,7 @@ export default function App() {
     clearUart,
     sendUartTx,
     sendTouchEvent,
+    sendOsCommand,
   } = useSnowBoard();
 
   const [consoleOpen, setConsoleOpen] = useState(false);
@@ -40,16 +43,22 @@ export default function App() {
   return (
     <main className="h-screen w-screen bg-canvas flex items-center justify-center p-4 sm:p-6 overflow-hidden select-none">
       {/* Centered minimal mobile hardware viewport + flush vertical button bar */}
-      <div className="flex items-stretch h-[min(86vh,760px)] max-w-full">
-        {/* Sharp-cornered (0px radius) mobile framebuffer canvas */}
+      <div className="flex items-stretch h-[min(88vh,780px)] max-w-full">
+        {/* Sharp-cornered (0px radius) mobile framebuffer canvas + Snowstrom OS */}
         <div
-          className="h-full border border-hairline bg-black overflow-hidden shrink"
+          className="relative h-full border border-hairline bg-black overflow-hidden shrink"
           data-state={powered ? (running ? 'running' : 'paused') : 'off'}
         >
           <DisplayFramebuffer
             powered={powered}
             displayState={snapshot?.display ?? null}
             frame={frame}
+            onTouchEvent={sendTouchEvent}
+          />
+          <SnowstromShell
+            powered={powered}
+            os={osSnapshot}
+            onCommand={sendOsCommand}
             onTouchEvent={sendTouchEvent}
           />
         </div>

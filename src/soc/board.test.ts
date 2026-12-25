@@ -1,8 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SnowBoardM1 } from './board';
+import { SnowstromOs } from '../os/services/systemServer';
 import {
   AUDIO_BASE,
+  AUDIO_CMD,
+  AUDIO_CTRL,
+  AUDIO_ERR,
+  AUDIO_HOST_STATE,
+  AUDIO_ID_VALUE,
+  AUDIO_INT,
+  AUDIO_REG,
+  AUDIO_RING_ADDR,
+  AUDIO_STATUS,
   BASEBAND_BASE,
   BASEBAND_CMD,
   BASEBAND_ID_VALUE,
@@ -52,6 +62,12 @@ import {
   RTC_ID_VALUE,
   RTC_REG,
   SENSOR_BASE,
+  SENSOR_CMD,
+  SENSOR_ID_VALUE,
+  SENSOR_INT,
+  SENSOR_REG,
+  SENSOR_SOURCE,
+  SENSOR_STATUS,
   SMP_CORE_COUNT,
   SPI_BASE,
   SPI_INTID,
@@ -86,6 +102,14 @@ import {
   WDT_KICK_MAGIC,
   WDT_REG,
   WIFI_BASE,
+  WIFI_CMD,
+  WIFI_ERR,
+  WIFI_ID_VALUE,
+  WIFI_INT,
+  WIFI_REG,
+  WIFI_SECURITY,
+  WIFI_STATE,
+  WIFI_STATUS,
   spiNumberFromIntid,
 } from './memoryMap';
 import { ARCH_SYSREG, COND, SYSREG, asm, disassemble } from './isa';
@@ -217,21 +241,20 @@ test('UFS Block Storage performs 512B DMA sector write/read and persists across 
   assert.equal(board.bus.read32(UFS_DMA_RX_ADDR + 4), 0x00000042);
 });
 
-test('SystemBus strictly isolates the 3 remaining unimplemented peripherals (Wi-Fi, Audio, Sensor Hub)', () => {
+test('All 20 bus blocks including Wi-Fi, Audio, and Sensor Hub are online while unmapped addresses still fault', () => {
   const board = new SnowBoardM1();
   board.powerOn();
 
-  const targets = [
-    { id: 'wifi', addr: WIFI_BASE, code: BusFaultCode.DEV_NOT_IMPLEMENTED },
-    { id: 'audio', addr: AUDIO_BASE, code: BusFaultCode.DEV_NOT_IMPLEMENTED },
-    { id: 'sensor', addr: SENSOR_BASE, code: BusFaultCode.DEV_NOT_IMPLEMENTED },
+  const onlineTargets = [
+    { id: 'wifi', addr: WIFI_BASE, expectedId: WIFI_ID_VALUE },
+    { id: 'audio', addr: AUDIO_BASE, expectedId: AUDIO_ID_VALUE },
+    { id: 'sensor', addr: SENSOR_BASE, expectedId: SENSOR_ID_VALUE },
   ] as const;
 
-  for (const t of targets) {
+  for (const t of onlineTargets) {
     const res = board.probeBus('READ', t.addr);
-    assert.equal(res.faulted, true, `${t.id} must fault`);
-    assert.equal(res.value, BUS_FAULT_RETURN_32, `${t.id} must return 0xFFFFFFFF`);
-    assert.equal(res.farEl1, t.addr);
+    assert.equal(res.faulted, false, `${t.id} must be online`);
+    assert.equal(res.value, t.expectedId, `${t.id} must return hardware ID`);
   }
 
   const hole = board.probeBus('READ', 0xdead_bef0);
@@ -239,14 +262,12 @@ test('SystemBus strictly isolates the 3 remaining unimplemented peripherals (Wi-
   assert.equal(hole.value, BUS_FAULT_RETURN_32);
 
   const devices = board.bus.getDeviceSnapshots();
+  assert.equal(devices.every((d) => d.implemented && d.state === 'ONLINE'), true);
   const trace = board.bus.getTrace();
-  for (const t of targets) {
-    assert.equal(devices.find((d) => d.id === t.id)?.faultCount, 1);
-    assert.equal(
-      trace.some((e) => e.address === t.addr && e.faultCode === t.code),
-      true,
-    );
-  }
+  assert.equal(
+    trace.some((e) => e.address === 0xdead_bef0 && e.faultCode === BusFaultCode.UNMAPPED_ADDRESS),
+    true,
+  );
 });
 
 test('CPU core executes AArch64-inspired arithmetic, branch, and memory instructions', () => {
@@ -279,11 +300,18 @@ test('CPU core executes AArch64-inspired arithmetic, branch, and memory instruct
   assert.equal(disassemble(asm.ret()), 'RET');
 });
 
-test('BootROM POST verifies all 6 core blocks, isolates 5 unimplemented blocks, and handles Touch + UART IRQs', () => {
+test('BootROM POST verifies all hardware blocks including Wi-Fi, Audio sine DMA, and Sensor Hub with 0 faults', () => {
   let flushedFrames = 0;
+  let audioChunks = 0;
   const board = new SnowBoardM1({
+    initialAudioHostState: AUDIO_HOST_STATE.SUSPENDED,
     onDisplayFlush: () => {
       flushedFrames += 1;
+    },
+    onAudioPcm: (chunk) => {
+      if (chunk.samples.some((s) => Math.abs(s) > 0.01)) {
+        audioChunks += 1;
+      }
     },
   });
 
@@ -320,12 +348,15 @@ test('BootROM POST verifies all 6 core blocks, isolates 5 unimplemented blocks, 
   assert.match(log, /\[Post\]\s+Storage.*Ok.*boot#1/);
   assert.match(log, /\[Post\]\s+eSIM \(0x10007000\): Ok, ESIM NO_PROFILE \(factory empty, virtual\)/);
   assert.match(log, /\[Post\]\s+Baseband \(0x10006000\): Ok, BCM1 virtual AT\+CPIN\? -> \+CME ERROR: SIM not inserted/);
-  assert.match(log, /\[Fault\]\s+Wi-Fi\/WLAN\s+\(0x10008000\).*0xFFFFFFFF/);
-  assert.match(log, /\[Fault\]\s+Audio\s+\(0x10009000\).*0xFFFFFFFF/);
-  assert.match(log, /\[Fault\]\s+Sensor Hub\s+\(0x1000A000\).*0xFFFFFFFF/);
+  assert.match(log, /\[Post\]\s+Wi-Fi \(0x10008000\): Ok, WLAN scan\/IRQ38 verified/);
+  assert.match(log, /\[Post\]\s+Audio \(0x10009000\): Ok, AUD1 48kHz 16-bit sine DMA host=AUDIO_SUSPENDED/);
+  assert.match(log, /\[Post\]\s+Sensor Hub \(0x1000A000\): Ok, SNS1 Z=\+9\.81m\/s2 ALS\/Prox ready/);
+  assert.match(log, /\[Boot\] POST complete \(0 faults\)/);
 
   const snap = board.getSnapshot();
-  assert.equal(snap.totalFaults, 3);
+  assert.equal(snap.totalFaults, 0);
+  assert.ok(audioChunks > 0, 'BootROM sine-wave chime must emit non-silent PCM frames via DMA');
+  assert.ok(snap.audio.framesPlayed > 0, 'BootROM must advance Audio DMA FRAMES_PLAYED');
   assert.equal(snap.display.enabled, true);
   assert.equal(snap.storage.writeSectors, 1);
   assert.equal(snap.storage.readSectors, 2);
@@ -930,7 +961,7 @@ test('4-core SMP and ARM PSCI v1.1 wake all secondary cores, query AFFINITY_INFO
   }
 });
 
-test('DTB exposes 4 CPUs and 5 disabled chips; bootLinuxImage follows ARM64 Boot Protocol', () => {
+test('DTB exposes 4 CPUs and 0 disabled chips; bootLinuxImage follows ARM64 Boot Protocol', () => {
   const board = new SnowBoardM1();
   board.powerOn();
 
@@ -938,9 +969,12 @@ test('DTB exposes 4 CPUs and 5 disabled chips; bootLinuxImage follows ARM64 Boot
   assert.equal(summary.valid, true);
   assert.equal(summary.magic, FDT_MAGIC);
   assert.equal(summary.cpuNodes.length, SMP_CORE_COUNT);
-  assert.equal(summary.disabledNodes.length, 3);
+  assert.equal(summary.disabledNodes.length, 0);
   assert.ok(summary.nodes.includes('baseband@10006000'));
   assert.ok(summary.nodes.includes('esim@10007000'));
+  assert.ok(summary.nodes.includes('wifi@10008000'));
+  assert.ok(summary.nodes.includes('audio@10009000'));
+  assert.ok(summary.nodes.includes('sensor@1000a000'));
   assert.ok(summary.nodes.includes('psci'));
   assert.ok(summary.nodes.includes('chosen'));
   assert.ok(summary.nodes.includes('cpu@3'));
@@ -1066,12 +1100,12 @@ test('GICv3 GICD/GICR, ICC_* sysregs, cross-core SGI IPI, and ARM Generic Timer 
   assert.equal(board.gicv3.acknowledgeIrq(1), 5); // Cross-core SGI 5 arrived on Core 1
   assert.equal(board.gicv3.getSnapshot().ipiCount, 1);
 
-  // Verify DTB advertises arm,gic-v3, both virtio_mmio nodes, and still 5 disabled chips
+  // Verify DTB advertises arm,gic-v3, both virtio_mmio nodes, and 0 disabled chips
   const summary = board.getDtbSummary();
   assert.ok(summary.nodes.includes('intc@8000000'));
   assert.ok(summary.nodes.includes('virtio_mmio@a000000'));
   assert.ok(summary.nodes.includes('virtio_mmio@a000200'));
-  assert.equal(summary.disabledNodes.length, 3);
+  assert.equal(summary.disabledNodes.length, 0);
 });
 
 test('EL2 hypervisor state configures HCR_EL2/VBAR_EL2/CNTHCTL_EL2 and drops cleanly to EL1h via ERET', () => {
@@ -1572,7 +1606,7 @@ test('Hydration barrier prevents boot/write races, deduplicates reads, and repor
   assert.match(degState.diagnostic ?? '', /disk exploded/);
 });
 
-test('GICv3 interrupt matrix & DTB SPI specifiers match end-to-end across all 8 SPI sources', () => {
+test('GICv3 interrupt matrix & DTB SPI specifiers match end-to-end across all 11 SPI sources', () => {
   const board = new SnowBoardM1();
   board.powerOn();
 
@@ -1585,6 +1619,9 @@ test('GICv3 interrupt matrix & DTB SPI specifiers match end-to-end across all 8 
     ['ufs@10005000', SPI_INTID.STORAGE, 4],
     ['framebuffer@2000000', SPI_INTID.VSYNC, 4],
     ['baseband@10006000', SPI_INTID.BASEBAND, 4],
+    ['wifi@10008000', SPI_INTID.WIFI, 4],
+    ['audio@10009000', SPI_INTID.AUDIO, 4],
+    ['sensor@1000a000', SPI_INTID.SENSOR, 4],
     ['virtio_mmio@a000000', SPI_INTID.VIRTIO_BLK, 1],
     ['virtio_mmio@a000200', SPI_INTID.VIRTIO_CONSOLE, 1],
   ];
@@ -1661,6 +1698,30 @@ test('GICv3 interrupt matrix & DTB SPI specifiers match end-to-end across all 8 
   board.baseband.executeAtCommand('AT');
   verifyGicv3RoundTrip(SPI_INTID.BASEBAND, 0, () =>
     board.bus.write32(BASEBAND_BASE + BASEBAND_REG.INT_CLEAR, 0x7),
+  );
+
+  // Wi-Fi (SPI 6, INTID 38)
+  enableSpiOnCore(SPI_INTID.WIFI, 0);
+  board.bus.write32(WIFI_BASE + WIFI_REG.CMD, WIFI_CMD.POWER_ON);
+  board.bus.write32(WIFI_BASE + WIFI_REG.SCAN_DELAY, 2);
+  board.bus.write32(WIFI_BASE + WIFI_REG.CMD, WIFI_CMD.SCAN);
+  board.wifi.tick(2);
+  verifyGicv3RoundTrip(SPI_INTID.WIFI, 0, () =>
+    board.bus.write32(WIFI_BASE + WIFI_REG.INT_CLEAR, 0x1f),
+  );
+
+  // Audio (SPI 7, INTID 39)
+  enableSpiOnCore(SPI_INTID.AUDIO, 0);
+  board.setAudioHostState(AUDIO_HOST_STATE.SUSPENDED);
+  verifyGicv3RoundTrip(SPI_INTID.AUDIO, 0, () =>
+    board.bus.write32(AUDIO_BASE + AUDIO_REG.INT_CLEAR, 0x07),
+  );
+
+  // Sensor Hub (SPI 8, INTID 40)
+  enableSpiOnCore(SPI_INTID.SENSOR, 0);
+  board.updateSensorFromHost({ lux: 12, source: 'test' });
+  verifyGicv3RoundTrip(SPI_INTID.SENSOR, 0, () =>
+    board.bus.write32(SENSOR_BASE + SENSOR_REG.INT_CLEAR, 0x0f),
   );
 
   // Disabling Touch IRQ_ENABLE must deassert both legacy GIC and GICv3
@@ -2031,3 +2092,357 @@ test('UFS tracks per-LBA durability independently, retries latest bytes, and kee
   assert.equal(board.bus.read32(STORAGE_BASE + STORAGE_REG.STATUS) & (1 << 4), 0);
 });
 
+test('Wi-Fi controller state machine, AP scan IRQ, write-only PSK auth, IP lease, and host link-down reflection work', () => {
+  const board = new SnowBoardM1({ initialWifiHostOnline: true });
+  board.powerOn();
+
+  assert.equal(board.bus.read32(WIFI_BASE + WIFI_REG.ID), WIFI_ID_VALUE);
+  assert.equal(board.bus.read32(WIFI_BASE + WIFI_REG.STATE), WIFI_STATE.POWER_OFF);
+
+  // POWER_OFF -> IDLE
+  board.bus.write32(WIFI_BASE + WIFI_REG.CMD, WIFI_CMD.POWER_ON);
+  assert.equal(board.bus.read32(WIFI_BASE + WIFI_REG.STATE), WIFI_STATE.IDLE);
+
+  // IDLE -> SCANNING -> IDLE with SCAN_DONE IRQ and populated virtual AP table
+  board.bus.write32(WIFI_BASE + WIFI_REG.SCAN_DELAY, 5);
+  board.bus.write32(WIFI_BASE + WIFI_REG.CMD, WIFI_CMD.SCAN);
+  assert.equal(board.bus.read32(WIFI_BASE + WIFI_REG.STATE), WIFI_STATE.SCANNING);
+  board.wifi.tick(4);
+  assert.equal(board.bus.read32(WIFI_BASE + WIFI_REG.STATE), WIFI_STATE.SCANNING);
+  board.wifi.tick(1);
+  assert.equal(board.bus.read32(WIFI_BASE + WIFI_REG.STATE), WIFI_STATE.IDLE);
+  assert.ok((board.bus.read32(WIFI_BASE + WIFI_REG.INT_STATUS) & WIFI_INT.SCAN_DONE) !== 0);
+  assert.equal(board.bus.read32(WIFI_BASE + WIFI_REG.SCAN_COUNT), 3);
+  assert.equal(board.bus.read8(WIFI_BASE + WIFI_REG.SCAN_BUF + 0x26), 36); // ch 36
+  assert.equal(board.bus.read8(WIFI_BASE + WIFI_REG.SCAN_BUF + 0x27), WIFI_SECURITY.WPA3);
+  board.bus.write32(WIFI_BASE + WIFI_REG.INT_CLEAR, WIFI_INT.SCAN_DONE);
+
+  const writeStr = (base: number, text: string) => {
+    for (let i = 0; i < text.length; i += 1) {
+      board.bus.write8(base + i, text.charCodeAt(i));
+    }
+  };
+
+  // Write-only PSK check + wrong PSK returns AUTH_FAILED error & IRQ
+  writeStr(WIFI_BASE + WIFI_REG.SSID_BUF, 'SnowBoard-Lab-5G');
+  board.bus.write32(WIFI_BASE + WIFI_REG.SSID_LEN, 'SnowBoard-Lab-5G'.length);
+  writeStr(WIFI_BASE + WIFI_REG.PSK_BUF, 'wrong-key');
+  board.bus.write32(WIFI_BASE + WIFI_REG.PSK_LEN, 'wrong-key'.length);
+  assert.equal(board.bus.read8(WIFI_BASE + WIFI_REG.PSK_BUF), 0); // strictly write-only!
+  board.bus.write32(WIFI_BASE + WIFI_REG.CMD, WIFI_CMD.CONNECT);
+  assert.equal(board.bus.read32(WIFI_BASE + WIFI_REG.STATE), WIFI_STATE.AUTHENTICATING);
+  board.wifi.tick(10);
+  assert.equal(board.bus.read32(WIFI_BASE + WIFI_REG.STATE), WIFI_STATE.IDLE);
+  assert.equal(board.bus.read32(WIFI_BASE + WIFI_REG.LAST_ERR), WIFI_ERR.AUTH_FAILED);
+  assert.ok((board.bus.read32(WIFI_BASE + WIFI_REG.INT_STATUS) & WIFI_INT.AUTH_FAILED) !== 0);
+  assert.equal(board.bus.read32(WIFI_BASE + WIFI_REG.IP_ADDR), 0);
+  board.bus.write32(WIFI_BASE + WIFI_REG.INT_CLEAR, WIFI_INT.AUTH_FAILED);
+
+  // Correct PSK -> CONNECTED + active IP lease registers
+  writeStr(WIFI_BASE + WIFI_REG.PSK_BUF, 'snowboard-m1-lab');
+  board.bus.write32(WIFI_BASE + WIFI_REG.PSK_LEN, 'snowboard-m1-lab'.length);
+  board.bus.write32(WIFI_BASE + WIFI_REG.CMD, WIFI_CMD.CONNECT);
+  board.wifi.tick(10);
+  assert.equal(board.bus.read32(WIFI_BASE + WIFI_REG.STATE), WIFI_STATE.CONNECTED);
+  assert.equal(board.bus.read32(WIFI_BASE + WIFI_REG.IP_ADDR), 0xc0a82a64); // 192.168.42.100
+  assert.ok((board.bus.read32(WIFI_BASE + WIFI_REG.STATUS) & WIFI_STATUS.LINK_UP) !== 0);
+  assert.ok((board.bus.read32(WIFI_BASE + WIFI_REG.STATUS) & WIFI_STATUS.IP_VALID) !== 0);
+
+  // Real browser offline propagates hardware Link Down + drops IP routing
+  board.bus.write32(WIFI_BASE + WIFI_REG.INT_CLEAR, 0x1f);
+  board.setWifiHostOnline(false);
+  assert.equal(board.bus.read32(WIFI_BASE + WIFI_REG.STATUS) & WIFI_STATUS.HOST_ONLINE, 0);
+  assert.equal(board.bus.read32(WIFI_BASE + WIFI_REG.STATUS) & WIFI_STATUS.LINK_UP, 0);
+  assert.equal(board.bus.read32(WIFI_BASE + WIFI_REG.IP_ADDR), 0);
+  assert.equal(board.bus.read32(WIFI_BASE + WIFI_REG.LAST_ERR), WIFI_ERR.HOST_OFFLINE);
+  assert.ok((board.bus.read32(WIFI_BASE + WIFI_REG.INT_STATUS) & WIFI_INT.LINK_DOWN) !== 0);
+
+  // Returning online restores LINK_UP and IP lease
+  board.setWifiHostOnline(true);
+  assert.ok((board.bus.read32(WIFI_BASE + WIFI_REG.STATUS) & WIFI_STATUS.LINK_UP) !== 0);
+  assert.equal(board.bus.read32(WIFI_BASE + WIFI_REG.IP_ADDR), 0xc0a82a64);
+});
+
+test('Audio I2S PCM DMA streams real 16-bit sine wave from RAM, handles volume/mute/44.1kHz, underrun IRQ, and AUDIO_SUSPENDED', () => {
+  const received: Array<{ sampleRate: number; samples: Float32Array }> = [];
+  const board = new SnowBoardM1({
+    initialAudioHostState: AUDIO_HOST_STATE.SUSPENDED,
+    onAudioPcm: (chunk) => {
+      received.push({ sampleRate: chunk.sampleRate, samples: chunk.samples });
+    },
+  });
+  board.powerOn();
+
+  assert.equal(board.bus.read32(AUDIO_BASE + AUDIO_REG.ID), AUDIO_ID_VALUE);
+  assert.ok((board.bus.read32(AUDIO_BASE + AUDIO_REG.STATUS) & AUDIO_STATUS.AUDIO_SUSPENDED) !== 0);
+  assert.equal(board.bus.read32(AUDIO_BASE + AUDIO_REG.HOST_STATE), AUDIO_HOST_STATE.SUSPENDED);
+
+  // Reject unsupported sample rate & depth cleanly
+  board.bus.write32(AUDIO_BASE + AUDIO_REG.SAMPLE_RATE, 12345);
+  assert.equal(board.bus.read32(AUDIO_BASE + AUDIO_REG.LAST_ERR), AUDIO_ERR.INVALID_RATE);
+  board.bus.write32(AUDIO_BASE + AUDIO_REG.SAMPLE_RATE, 44_100);
+  assert.equal(board.bus.read32(AUDIO_BASE + AUDIO_REG.SAMPLE_RATE), 44_100);
+  board.bus.write32(AUDIO_BASE + AUDIO_REG.BIT_DEPTH, 24);
+  assert.equal(board.bus.read32(AUDIO_BASE + AUDIO_REG.LAST_ERR), AUDIO_ERR.INVALID_DEPTH);
+
+  // Write 64-sample 16-bit PCM sine wave into RAM ring buffer
+  board.bus.write32(AUDIO_BASE + AUDIO_REG.RING_ADDR, AUDIO_RING_ADDR);
+  board.bus.write32(AUDIO_BASE + AUDIO_REG.RING_SIZE, 256);
+  for (let i = 0; i < 64; i += 1) {
+    const sample = Math.round(Math.sin((2 * Math.PI * i) / 32) * 16384);
+    board.bus.ramView.setInt16(AUDIO_RING_ADDR + i * 2, sample, true);
+  }
+  board.bus.write32(AUDIO_BASE + AUDIO_REG.WRITE_PTR, 128);
+  board.bus.write32(AUDIO_BASE + AUDIO_REG.VOLUME, 50);
+  board.bus.write32(AUDIO_BASE + AUDIO_REG.INT_CLEAR, 0x07);
+  board.bus.write32(AUDIO_BASE + AUDIO_REG.CMD, AUDIO_CMD.START);
+
+  // Drain all 64 frames -> emits non-silent PCM scaled to 50% and raises UNDERRUN IRQ
+  const consumed = board.audio.drainFrames(64, board.bus.ramBytes, (c) =>
+    received.push({ sampleRate: c.sampleRate, samples: c.samples }),
+  );
+  assert.equal(consumed, 64);
+  assert.equal(board.bus.read32(AUDIO_BASE + AUDIO_REG.FRAMES_PLAYED), 64);
+  assert.equal(board.bus.read32(AUDIO_BASE + AUDIO_REG.READ_PTR), 128);
+  assert.ok((board.bus.read32(AUDIO_BASE + AUDIO_REG.INT_STATUS) & AUDIO_INT.UNDERRUN) !== 0);
+  const peak = Math.max(...Array.from(received[0].samples, Math.abs));
+  assert.ok(peak > 0.2 && peak < 0.3, `50% volume half-scale sine peak expected ~0.25, got ${peak}`);
+  assert.equal(received[0].sampleRate, 44_100);
+
+  // Mute outputs exact silence (all zeros)
+  board.bus.write32(AUDIO_BASE + AUDIO_REG.WRITE_PTR, 192);
+  board.bus.write32(
+    AUDIO_BASE + AUDIO_REG.CTRL,
+    AUDIO_CTRL.ENABLE | AUDIO_CTRL.DMA_RUN | AUDIO_CTRL.IRQ_ENABLE | AUDIO_CTRL.MUTE,
+  );
+  received.length = 0;
+  board.audio.drainFrames(16, board.bus.ramBytes, (c) =>
+    received.push({ sampleRate: c.sampleRate, samples: c.samples }),
+  );
+  assert.equal(received[0].samples.every((s) => s === 0), true);
+});
+
+test('Sensor Hub reports +9.81 m/s2 desktop baseline, ingests host DeviceMotion/ALS/Prox, and raises threshold IRQs', () => {
+  const board = new SnowBoardM1();
+  board.powerOn();
+
+  assert.equal(board.bus.read32(SENSOR_BASE + SENSOR_REG.ID), SENSOR_ID_VALUE);
+  assert.equal(board.bus.read32(SENSOR_BASE + SENSOR_REG.DATA_SOURCE), SENSOR_SOURCE.DESKTOP_BASELINE);
+  assert.equal(board.bus.read32(SENSOR_BASE + SENSOR_REG.ACCEL_Z) | 0, 9810);
+
+  // Live host DeviceMotion / Orientation reading updates fixed-point registers & DATA_SOURCE
+  board.updateSensorFromHost({
+    accelX: -1.25,
+    accelY: 2.5,
+    accelZ: 9.4,
+    gyroZ: 15.2,
+    alpha: 90.0,
+    source: 'host',
+  });
+  assert.equal(board.bus.read32(SENSOR_BASE + SENSOR_REG.DATA_SOURCE), SENSOR_SOURCE.HOST_SENSOR);
+  assert.equal(board.bus.read32(SENSOR_BASE + SENSOR_REG.ACCEL_X) | 0, -1250);
+  assert.equal(board.bus.read32(SENSOR_BASE + SENSOR_REG.ACCEL_Y) | 0, 2500);
+  assert.equal(board.bus.read32(SENSOR_BASE + SENSOR_REG.ACCEL_Z) | 0, 9400);
+  assert.equal(board.bus.read32(SENSOR_BASE + SENSOR_REG.GYRO_Z) | 0, 15200);
+  assert.equal(board.bus.read32(SENSOR_BASE + SENSOR_REG.ORIENT_ALPHA) | 0, 90000);
+  assert.ok((board.bus.read32(SENSOR_BASE + SENSOR_REG.STATUS) & SENSOR_STATUS.LIVE_MOTION) !== 0);
+  assert.ok((board.bus.read32(SENSOR_BASE + SENSOR_REG.INT_STATUS) & SENSOR_INT.MOTION_UPDATE) !== 0);
+
+  // ALS low/high threshold interrupts
+  board.bus.write32(SENSOR_BASE + SENSOR_REG.INT_CLEAR, 0x0f);
+  board.bus.write32(SENSOR_BASE + SENSOR_REG.ALS_LOW_THR, 100);
+  board.bus.write32(SENSOR_BASE + SENSOR_REG.ALS_HIGH_THR, 800);
+  board.updateSensorFromHost({ lux: 40, source: 'host' });
+  assert.ok((board.bus.read32(SENSOR_BASE + SENSOR_REG.INT_STATUS) & SENSOR_INT.ALS_LOW) !== 0);
+  board.bus.write32(SENSOR_BASE + SENSOR_REG.INT_CLEAR, 0x0f);
+  board.updateSensorFromHost({ lux: 1200, source: 'host' });
+  assert.ok((board.bus.read32(SENSOR_BASE + SENSOR_REG.INT_STATUS) & SENSOR_INT.ALS_HIGH) !== 0);
+
+  // Proximity near interrupt
+  board.bus.write32(SENSOR_BASE + SENSOR_REG.INT_CLEAR, 0x0f);
+  board.updateSensorFromHost({ proximity: 1, source: 'test' });
+  assert.equal(board.bus.read32(SENSOR_BASE + SENSOR_REG.PROXIMITY), 1);
+  assert.ok((board.bus.read32(SENSOR_BASE + SENSOR_REG.STATUS) & SENSOR_STATUS.PROX_NEAR) !== 0);
+  assert.ok((board.bus.read32(SENSOR_BASE + SENSOR_REG.INT_STATUS) & SENSOR_INT.PROX_NEAR) !== 0);
+
+  // CMD RESET_DEFAULTS restores +9.81 m/s2 gravity baseline
+  board.bus.write32(SENSOR_BASE + SENSOR_REG.CMD, SENSOR_CMD.RESET_DEFAULTS);
+  assert.equal(board.bus.read32(SENSOR_BASE + SENSOR_REG.DATA_SOURCE), SENSOR_SOURCE.DESKTOP_BASELINE);
+  assert.equal(board.bus.read32(SENSOR_BASE + SENSOR_REG.ACCEL_Z) | 0, 9810);
+  assert.equal(board.bus.read32(SENSOR_BASE + SENSOR_REG.PROXIMITY), 0);
+});
+
+test('Snowstrom OS SNFS mounts /system (RO), /vendor (RO), /data (RW) and persists across reboot without touching POST LBAs', () => {
+  const sectors = new Map<number, Uint8Array>();
+  const makeBoard = () => {
+    const b = new SnowBoardM1({
+      onStorageSectorWrite: (lba, data) => {
+        sectors.set(lba, data.slice());
+      },
+      storagePersistent: true,
+    });
+    for (const [lba, data] of sectors.entries()) {
+      b.storage.hydrateSector(lba, data);
+    }
+    b.powerOn();
+    return b;
+  };
+
+  // Write sentinel in BootROM POST region (LBA 2)
+  const b1 = makeBoard();
+  const sentinel = new Uint8Array(512);
+  sentinel[0] = 0xbe;
+  sentinel[1] = 0xef;
+  b1.storage.hydrateSector(2, sentinel);
+  sectors.set(2, sentinel.slice());
+
+  const os1 = new SnowstromOs(b1);
+  os1.boot();
+  const snap1 = os1.getSnapshot();
+  assert.equal(snap1.bootStage, 'OOBE');
+  assert.equal(snap1.partitions.length, 3);
+  assert.deepEqual(
+    snap1.partitions.map((p) => p.mount),
+    ['/system', '/vendor', '/data'],
+  );
+
+  // Read-only protection on /system and /vendor
+  assert.equal(os1.kernel.fs.writeFile('/system/hack.txt', 'nope').ok, false);
+  assert.equal(os1.kernel.fs.writeFile('/vendor/hack.txt', 'nope').ok, false);
+
+  // Persist user file + OOBE completion on /data
+  os1.kernel.fs.writeFile('/data/note.txt', 'hello-snowstrom');
+  os1.dispatch({ type: 'COMPLETE_OOBE' });
+  assert.equal(b1.storage.readSectorDirect(2)[0], 0xbe);
+  assert.equal(b1.storage.readSectorDirect(2)[1], 0xef);
+
+  // Cold reboot with new board hydrated from the same sector store
+  const b2 = makeBoard();
+  const os2 = new SnowstromOs(b2);
+  os2.boot();
+  const snap2 = os2.getSnapshot();
+  assert.equal(snap2.setupComplete, true);
+  assert.equal(snap2.bootStage, 'LOCKED'); // Skips OOBE after /data persistence!
+  assert.equal(os2.kernel.fs.readFile('/data/note.txt'), 'hello-snowstrom');
+  assert.equal(b2.storage.readSectorDirect(2)[0], 0xbe);
+});
+
+test('Snowstrom OS HALs integrate 1:1 with GPU2D SurfaceFlinger, Audio PCM, Wi-Fi PSK, Sensor Hub, and Radio AT', () => {
+  const board = new SnowBoardM1();
+  board.powerOn();
+  const pcmChunks: number[] = [];
+  const os = new SnowstromOs(board, (chunk) => {
+    pcmChunks.push(chunk.samples.length);
+  });
+  os.boot();
+
+  // DTB resolution & SurfaceFlinger GPU2D frame composition
+  const initialSnap = os.getSnapshot();
+  assert.equal(initialSnap.dtbSummary.valid, true);
+  assert.equal(initialSnap.displayWidth, DISPLAY_DEFAULT_WIDTH);
+  assert.equal(initialSnap.displayHeight, DISPLAY_DEFAULT_HEIGHT);
+  assert.ok(initialSnap.surfaceFrames >= 1);
+
+  // Sensor Hub HAL baseline & proximity update
+  assert.equal(initialSnap.sensor.accel.z, 9.81);
+  os.dispatch({ type: 'SENSOR_SET_TEST', sample: { lux: 15, proximity: 1 } });
+  const afterSensor = os.getSnapshot();
+  assert.equal(afterSensor.sensor.alsLux, 15);
+  assert.equal(afterSensor.sensor.proximity, 1);
+
+  // Audio HAL real PCM synthesis & synchronous DMA drain
+  const toneRes = os.dispatch({ type: 'AUDIO_PLAY_TEST_TONE', freqHz: 440, durationMs: 40 });
+  assert.equal(toneRes.ok, true);
+  assert.ok(board.audio.getState().framesPlayed > 0);
+  assert.ok(pcmChunks.length > 0);
+
+  // Wi-Fi HAL scan & write-only PSK auth failure vs success
+  os.dispatch({ type: 'WIFI_SET_POWER', enabled: true });
+  const scanRes = os.dispatch({ type: 'WIFI_SCAN' });
+  assert.equal(scanRes.ok, true);
+  assert.ok(os.getSnapshot().scannedAps.length >= 2);
+  const badAuth = os.dispatch({ type: 'WIFI_CONNECT', ssid: 'SnowBoard-Lab-5G', psk: 'wrong-key' });
+  assert.equal(badAuth.ok, false);
+  const goodAuth = os.dispatch({ type: 'WIFI_CONNECT', ssid: 'SnowBoard-Lab-5G', psk: 'snowboard2026' });
+  assert.equal(goodAuth.ok, true);
+  assert.equal(os.getSnapshot().wifi.state, 'CONNECTED');
+  assert.ok(os.getSnapshot().wifi.ipAddr !== null);
+});
+
+test('Snowstrom OS enforces honest Be:Comm No Service gating until eSIM activation, then enables Dialer & SMS', () => {
+  const board = new SnowBoardM1();
+  board.powerOn();
+  const os = new SnowstromOs(board);
+  os.boot();
+  os.dispatch({ type: 'COMPLETE_OOBE' });
+  os.dispatch({ type: 'UNLOCK' });
+
+  // Without eSIM: honest No Service, SMS & Dialer blocked
+  const noSim = os.getSnapshot();
+  assert.equal(noSim.telephony.operatorLabel, 'No Service');
+  assert.equal(noSim.telephony.registered, false);
+  assert.equal(os.dispatch({ type: 'SMS_SEND', peer: '114', body: 'hi' }).ok, false);
+  assert.equal(os.dispatch({ type: 'DIAL_START', number: '114' }).ok, false);
+
+  // Provision Be:Comm eSIM through real 0x1000_7000 MMIO controller
+  const prov = os.dispatch({ type: 'ESIM_PROVISION', activationCode: 'BECOMM-2026-0001' });
+  assert.equal(prov.ok, true);
+  const reg = os.getSnapshot();
+  assert.equal(reg.telephony.simReady, true);
+  assert.equal(reg.telephony.registered, true);
+  assert.equal(reg.telephony.operatorLabel, 'Be:Comm');
+  assert.ok(reg.telephony.signalBars > 0);
+
+  // Now outgoing SMS, incoming test SMS over SPI 37, and voice call succeed
+  assert.equal(os.dispatch({ type: 'SMS_SEND', peer: '114', body: 'hello' }).ok, true);
+  assert.equal(os.dispatch({ type: 'MODEM_RECEIVE_TEST_SMS', sender: 'Be:Comm', body: 'Welcome!' }).ok, true);
+  assert.equal(os.getSnapshot().smsMessages.length, 2);
+  assert.equal(os.dispatch({ type: 'DIAL_START', number: '114' }).ok, true);
+  assert.equal(os.getSnapshot().activeCall?.number, '114');
+  assert.equal(os.dispatch({ type: 'DIAL_END' }).ok, true);
+  assert.equal(os.getSnapshot().activeCall, null);
+  assert.ok(os.getSnapshot().callLog.some((c) => c.number === '114' && c.direction === 'OUTGOING'));
+
+  // ActivityManager launch / back / recents lifecycle
+  os.dispatch({ type: 'LAUNCH_APP', packageName: 'com.snowstrom.settings' });
+  assert.equal(os.getSnapshot().focusedPackage, 'com.snowstrom.settings');
+  os.dispatch({ type: 'NAV_BACK' });
+  assert.equal(os.getSnapshot().focusedPackage, 'com.snowstrom.launcher');
+});
+
+test('Snowstrom OS Binder IPC and ADB/Shell execute ps, df, service list, dumpsys, AT, and factory-reset', () => {
+  const board = new SnowBoardM1();
+  board.powerOn();
+  const os = new SnowstromOs(board);
+  os.boot();
+  os.dispatch({ type: 'COMPLETE_OOBE' });
+  os.dispatch({ type: 'UNLOCK' });
+  os.dispatch({ type: 'ESIM_PROVISION', activationCode: 'BECOMM-2026-0001' });
+
+  const ps = os.dispatch({ type: 'SHELL_EXEC', command: 'ps' });
+  assert.equal(ps.ok, true);
+  assert.ok((ps.output ?? '').includes('surfaceflinger'));
+  assert.ok((ps.output ?? '').includes('rild'));
+
+  const df = os.dispatch({ type: 'SHELL_EXEC', command: 'df' });
+  assert.ok((df.output ?? '').includes('/system'));
+  assert.ok((df.output ?? '').includes('/vendor'));
+  assert.ok((df.output ?? '').includes('/data'));
+
+  const svcs = os.dispatch({ type: 'SHELL_EXEC', command: 'service list' });
+  assert.ok((svcs.output ?? '').includes('telephony.registry'));
+  assert.ok((svcs.output ?? '').includes('wifi'));
+
+  const dump = os.dispatch({ type: 'SHELL_EXEC', command: 'dumpsys telephony.registry' });
+  assert.ok((dump.output ?? '').includes('Be:Comm'));
+
+  const at = os.dispatch({ type: 'SHELL_EXEC', command: 'at AT+CPIN?' });
+  assert.ok((at.output ?? '').includes('+CPIN: READY'));
+
+  const reset = os.dispatch({ type: 'FACTORY_RESET' });
+  assert.equal(reset.ok, true);
+  const afterReset = os.getSnapshot();
+  assert.equal(afterReset.setupComplete, false);
+  assert.equal(afterReset.bootStage, 'OOBE');
+  assert.equal(afterReset.esim.hasProfile, false);
+});

@@ -13,6 +13,7 @@ export const BOOT_DATA_ADDR = 0x0000_0800;
 export const RAM_TEST_ADDR = 0x0001_0000;
 export const UFS_DMA_TX_ADDR = 0x0002_0000; // 512B POST write scratch buffer
 export const UFS_DMA_RX_ADDR = 0x0002_0400; // 512B POST read-back scratch buffer
+export const AUDIO_RING_ADDR = 0x01e0_0000; // 1 MiB I2S PCM ring buffer region cleanly below DTB
 export const DISPLAY_FB_ADDR = 0x0200_0000;
 export const DISPLAY_DEFAULT_WIDTH = 144;
 export const DISPLAY_DEFAULT_HEIGHT = 256;
@@ -103,8 +104,7 @@ export const BASEBAND_SIZE = 0x0000_1000; // 0x1000_6000 ~ 0x1000_6FFF
 export const ESIM_BASE = 0x1000_7000;
 export const ESIM_SIZE = 0x0000_1000; // 0x1000_7000 ~ 0x1000_7FFF
 
-// Unimplemented hardware blocks (strict hardware isolation -> BUS_FAULT / 0xFFFFFFFF)
-
+// Wireless, Audio I2S DSP, and Sensor Hub Subsystems (ONLINE)
 export const WIFI_BASE = 0x1000_8000;
 export const WIFI_SIZE = 0x0000_1000; // 0x1000_8000 ~ 0x1000_8FFF
 
@@ -181,6 +181,9 @@ export const SPI_INTID = {
   STORAGE: 35, // SPI 3
   VSYNC: 36, // SPI 4
   BASEBAND: 37, // SPI 5
+  WIFI: 38, // SPI 6
+  AUDIO: 39, // SPI 7
+  SENSOR: 40, // SPI 8
   VIRTIO_BLK: 48, // SPI 16
   VIRTIO_CONSOLE: 49, // SPI 17
 } as const;
@@ -266,6 +269,9 @@ export const IRQ_ID = {
   STORAGE: 4,
   BASEBAND: 5,
   VSYNC: 6,
+  WIFI: 7,
+  AUDIO: 8,
+  SENSOR: 9,
 } as const;
 
 export const GIC_SPURIOUS_IRQ = 1023;
@@ -554,6 +560,226 @@ export const ESIM_ERR = {
   PERSISTENCE_FAILED: 7,
 } as const;
 
+// Wi-Fi / WLAN Controller Register Offsets (0x1000_8000)
+export const WIFI_REG = {
+  ID: 0x00, // R: 0x574C414E ("WLAN")
+  CTRL: 0x04, // R/W: bit0=POWER_ENABLE, bit1=IRQ_ENABLE, bit2=AUTO_DHCP
+  STATUS: 0x08, // R: bit0=POWERED, bit1=HOST_ONLINE, bit2=LINK_UP, bit3=SCAN_DONE, bit4=ERROR, bit5=IP_VALID
+  STATE: 0x0c, // R: 0=POWER_OFF, 1=IDLE, 2=SCANNING, 3=AUTHENTICATING, 4=CONNECTED
+  CMD: 0x10, // W: 1=POWER_ON, 2=POWER_OFF, 3=SCAN, 4=CONNECT, 5=DISCONNECT, 6=RESET
+  INT_STATUS: 0x14, // R: bit0=SCAN_DONE, bit1=CONNECTED, bit2=AUTH_FAILED, bit3=LINK_DOWN, bit4=DISCONNECTED
+  INT_CLEAR: 0x18, // W: write-1-to-clear interrupt status bits
+  LAST_ERR: 0x1c, // R: 0=OK, 1=POWER_OFF, 2=BUSY, 3=AP_NOT_FOUND, 4=AUTH_FAILED, 5=HOST_OFFLINE, 6=INVALID_CMD, 7=INVALID_PARAM
+  SCAN_COUNT: 0x20, // R: virtual AP count in SCAN_BUF
+  SCAN_DELAY: 0x24, // R/W: clock ticks before scan completes
+  SSID_LEN: 0x28, // R/W: bytes written to SSID_BUF
+  PSK_LEN: 0x2c, // R/W: bytes written to write-only PSK_BUF
+  IP_ADDR: 0x30, // R: packed IPv4 address (e.g. 192.168.42.100) when IP_VALID
+  NETMASK: 0x34, // R: packed IPv4 netmask (255.255.255.0) when IP_VALID
+  GATEWAY: 0x38, // R: packed IPv4 gateway (192.168.42.1) when IP_VALID
+  DNS: 0x3c, // R: packed IPv4 DNS (1.1.1.1) when IP_VALID
+  ACTIVE_RSSI: 0x40, // R: signed int32 dBm when connected
+  ACTIVE_CHANNEL: 0x44, // R: active channel number
+  ACTIVE_SECURITY: 0x48, // R: 0=OPEN, 1=WPA2, 2=WPA3
+  LINK_CHANGES: 0x4c, // R: cumulative host link transitions
+  SSID_BUF: 0x80, // R/W: 32-byte target SSID staging buffer (0x80..0x9F)
+  PSK_BUF: 0xa0, // W-only: 64-byte PSK buffer (0xA0..0xDF); reads always return 0
+  ACTIVE_SSID_BUF: 0xe0, // R: 32-byte connected SSID ASCII buffer (0xE0..0xFF)
+  SCAN_BUF: 0x100, // R: 8 x 64-byte AP descriptor table (0x100..0x2FF)
+} as const;
+
+export const WIFI_SSID_BUF_SIZE = 32;
+export const WIFI_PSK_BUF_SIZE = 64;
+export const WIFI_SCAN_ENTRY_SIZE = 64;
+export const WIFI_SCAN_MAX_ENTRIES = 8;
+
+export const WIFI_CTRL = {
+  POWER_ENABLE: 1 << 0,
+  IRQ_ENABLE: 1 << 1,
+  AUTO_DHCP: 1 << 2,
+} as const;
+
+export const WIFI_STATE = {
+  POWER_OFF: 0,
+  IDLE: 1,
+  SCANNING: 2,
+  AUTHENTICATING: 3,
+  CONNECTED: 4,
+} as const;
+
+export const WIFI_STATUS = {
+  POWERED: 1 << 0,
+  HOST_ONLINE: 1 << 1,
+  LINK_UP: 1 << 2,
+  SCAN_COMPLETE: 1 << 3,
+  ERROR: 1 << 4,
+  IP_VALID: 1 << 5,
+} as const;
+
+export const WIFI_CMD = {
+  POWER_ON: 1,
+  POWER_OFF: 2,
+  SCAN: 3,
+  CONNECT: 4,
+  DISCONNECT: 5,
+  RESET: 6,
+} as const;
+
+export const WIFI_INT = {
+  SCAN_DONE: 1 << 0,
+  CONNECTED: 1 << 1,
+  AUTH_FAILED: 1 << 2,
+  LINK_DOWN: 1 << 3,
+  DISCONNECTED: 1 << 4,
+} as const;
+
+export const WIFI_ERR = {
+  OK: 0,
+  POWER_OFF: 1,
+  BUSY: 2,
+  AP_NOT_FOUND: 3,
+  AUTH_FAILED: 4,
+  HOST_OFFLINE: 5,
+  INVALID_CMD: 6,
+  INVALID_PARAM: 7,
+} as const;
+
+export const WIFI_SECURITY = {
+  OPEN: 0,
+  WPA2: 1,
+  WPA3: 2,
+} as const;
+
+// Audio Codec & I2S PCM DSP Register Offsets (0x1000_9000)
+export const AUDIO_REG = {
+  ID: 0x00, // R: 0x41554431 ("AUD1")
+  CTRL: 0x04, // R/W: bit0=ENABLE, bit1=DMA_RUN, bit2=IRQ_ENABLE, bit3=MUTE, bit4=LOOP
+  STATUS: 0x08, // R: bit0=ONLINE, bit1=PLAYING, bit2=HOST_RUNNING, bit3=AUDIO_SUSPENDED, bit4=UNDERRUN, bit5=HOST_UNAVAILABLE
+  HOST_STATE: 0x0c, // R: 0=UNAVAILABLE, 1=SUSPENDED, 2=RUNNING, 3=CLOSED
+  SAMPLE_RATE: 0x10, // R/W: 44100 or 48000 Hz
+  BIT_DEPTH: 0x14, // R/W: 16-bit signed LE PCM
+  CHANNELS: 0x18, // R/W: 1 (mono) or 2 (stereo)
+  VOLUME: 0x1c, // R/W: master volume 0..100
+  RING_ADDR: 0x20, // R/W: physical RAM address of PCM ring buffer
+  RING_SIZE: 0x24, // R/W: byte size of PCM ring buffer
+  WRITE_PTR: 0x28, // R/W: producer byte offset
+  READ_PTR: 0x2c, // R: consumer DMA byte offset
+  AVAIL_BYTES: 0x30, // R: unread PCM bytes queued in ring buffer
+  FRAMES_PLAYED: 0x34, // R: cumulative consumed PCM frames
+  UNDERRUN_CNT: 0x38, // R: cumulative underrun count
+  WATERMARK: 0x3c, // R/W: low-watermark threshold in bytes
+  INT_STATUS: 0x40, // R: bit0=UNDERRUN, bit1=LOW_WATERMARK, bit2=HOST_STATE_CHANGE
+  INT_CLEAR: 0x44, // W: write-1-to-clear interrupt status bits
+  CMD: 0x48, // W: 1=RESET_PTRS, 2=START, 3=STOP, 4=RESET_CODEC
+  LAST_ERR: 0x4c, // R: 0=OK, 1=INVALID_RATE, 2=INVALID_DEPTH, 3=INVALID_RING, 4=INVALID_CMD, 5=INVALID_CHANNELS
+} as const;
+
+export const AUDIO_CTRL = {
+  ENABLE: 1 << 0,
+  DMA_RUN: 1 << 1,
+  IRQ_ENABLE: 1 << 2,
+  MUTE: 1 << 3,
+  LOOP: 1 << 4,
+} as const;
+
+export const AUDIO_STATUS = {
+  ONLINE: 1 << 0,
+  PLAYING: 1 << 1,
+  HOST_RUNNING: 1 << 2,
+  AUDIO_SUSPENDED: 1 << 3,
+  UNDERRUN: 1 << 4,
+  HOST_UNAVAILABLE: 1 << 5,
+} as const;
+
+export const AUDIO_HOST_STATE = {
+  UNAVAILABLE: 0,
+  SUSPENDED: 1,
+  RUNNING: 2,
+  CLOSED: 3,
+} as const;
+
+export const AUDIO_INT = {
+  UNDERRUN: 1 << 0,
+  LOW_WATERMARK: 1 << 1,
+  HOST_STATE_CHANGE: 1 << 2,
+} as const;
+
+export const AUDIO_CMD = {
+  RESET_PTRS: 1,
+  START: 2,
+  STOP: 3,
+  RESET_CODEC: 4,
+} as const;
+
+export const AUDIO_ERR = {
+  OK: 0,
+  INVALID_RATE: 1,
+  INVALID_DEPTH: 2,
+  INVALID_RING: 3,
+  INVALID_CMD: 4,
+  INVALID_CHANNELS: 5,
+} as const;
+
+// Sensor Hub — IMU / ALS / Proximity Register Offsets (0x1000_A000)
+export const SENSOR_REG = {
+  ID: 0x00, // R: 0x534E5331 ("SNS1")
+  CTRL: 0x04, // R/W: bit0=ENABLE, bit1=IRQ_ENABLE, bit2=ALS_ENABLE, bit3=PROX_ENABLE, bit4=IMU_ENABLE
+  STATUS: 0x08, // R: bit0=ONLINE, bit1=LIVE_MOTION, bit2=LIVE_ALS, bit3=PROX_NEAR, bit4=ALS_TRIP
+  DATA_SOURCE: 0x0c, // R: 0=DESKTOP_BASELINE, 1=HOST_SENSOR, 2=TEST_INJECTED
+  ACCEL_X: 0x10, // R: signed int32 m/s^2 * 1000
+  ACCEL_Y: 0x14, // R: signed int32 m/s^2 * 1000
+  ACCEL_Z: 0x18, // R: signed int32 m/s^2 * 1000 (default +9810 = +9.81 m/s^2)
+  GYRO_X: 0x1c, // R: signed int32 deg/s * 1000
+  GYRO_Y: 0x20, // R: signed int32 deg/s * 1000
+  GYRO_Z: 0x24, // R: signed int32 deg/s * 1000
+  ORIENT_ALPHA: 0x28, // R: signed int32 deg * 1000
+  ORIENT_BETA: 0x2c, // R: signed int32 deg * 1000
+  ORIENT_GAMMA: 0x30, // R: signed int32 deg * 1000
+  ALS_LUX: 0x34, // R: unsigned int32 lux
+  ALS_LOW_THR: 0x38, // R/W: low ambient light threshold (lux)
+  ALS_HIGH_THR: 0x3c, // R/W: high ambient light threshold (lux)
+  PROXIMITY: 0x40, // R: 0=FAR, 1=NEAR
+  PROX_THR: 0x44, // R/W: proximity interrupt threshold (0 or 1)
+  INT_STATUS: 0x48, // R: bit0=ALS_LOW, bit1=ALS_HIGH, bit2=PROX_NEAR, bit3=MOTION_UPDATE
+  INT_CLEAR: 0x4c, // W: write-1-to-clear interrupt status bits
+  SAMPLE_CNT: 0x50, // R: cumulative sensor updates
+  CMD: 0x54, // W: 1=RESET_DEFAULTS, 2=RECHECK_THRESHOLDS
+} as const;
+
+export const SENSOR_CTRL = {
+  ENABLE: 1 << 0,
+  IRQ_ENABLE: 1 << 1,
+  ALS_ENABLE: 1 << 2,
+  PROX_ENABLE: 1 << 3,
+  IMU_ENABLE: 1 << 4,
+} as const;
+
+export const SENSOR_STATUS = {
+  ONLINE: 1 << 0,
+  LIVE_MOTION: 1 << 1,
+  LIVE_ALS: 1 << 2,
+  PROX_NEAR: 1 << 3,
+  ALS_TRIP: 1 << 4,
+} as const;
+
+export const SENSOR_SOURCE = {
+  DESKTOP_BASELINE: 0,
+  HOST_SENSOR: 1,
+  TEST_INJECTED: 2,
+} as const;
+
+export const SENSOR_INT = {
+  ALS_LOW: 1 << 0,
+  ALS_HIGH: 1 << 1,
+  PROX_NEAR: 1 << 2,
+  MOTION_UPDATE: 1 << 3,
+} as const;
+
+export const SENSOR_CMD = {
+  RESET_DEFAULTS: 1,
+  RECHECK_THRESHOLDS: 2,
+} as const;
+
 export type DeviceId =
   | 'ram'
   | 'pmic'
@@ -644,6 +870,9 @@ export const BATTERY_ID_VALUE = 0x42415431; // "BAT1"
 export const STORAGE_ID_VALUE = 0x55465331; // "UFS1"
 export const BASEBAND_ID_VALUE = 0x42434d31; // "BCM1"
 export const ESIM_ID_VALUE = 0x4553494d; // "ESIM"
+export const WIFI_ID_VALUE = 0x574c414e; // "WLAN"
+export const AUDIO_ID_VALUE = 0x41554431; // "AUD1"
+export const SENSOR_ID_VALUE = 0x534e5331; // "SNS1"
 export const PMIC_RESET_MAGIC = 0x52535431; // "RST1"
 export const BUS_FAULT_RETURN_32 = 0xffffffff;
 
