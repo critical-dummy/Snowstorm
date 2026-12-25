@@ -272,6 +272,9 @@
 ### 10.4 후속 리뷰(`962c963`) 반영 — UFS LBA별 독립 내구성 추적
 - 기존 전역 `persistOpSeq` 모델은 LBA 4 쓰기 실패 후 무관한 LBA 5 쓰기가 성공해도 장치 전체를 `'committed'`로 덮어쓰는 의미적 버그가 있었다(블록 장치는 단일 레코드인 eSIM과 다름).
 - `UfsStorageDevice`를 LBA별 세대 맵(`sectorGen`, `committedGen`, `failedSectors`, `flushError`)과 `dirtyLbas`/`failedLbas` 노출, 최신 RAM 내용을 다시 쓰는 `retryDirtySectors()` 구조로 교체했다.
-- 어떤 LBA든 미커밋 실패 상태로 남아 있는 한 `persistenceState === 'error'`와 `STORAGE_REG.STATUS` bit 4가 유지되며, 모든 실패 LBA가 재시도 또는 최신 세대 덮어쓰기로 커밋되어야만 `'committed'`로 돌아간다. (`npm test` **28/28 통과**, `tsc --noEmit` 0 에러, `playwright-cli` 콘솔 에러 0건.)
+- 어떤 LBA든 미커밋 실패 상태로 남아 있는 한 `persistenceState === 'error'`와 `STORAGE_REG.STATUS` bit 4가 유지되며, 모든 실패 LBA가 재시도 또는 최신 세대 덮어쓰기로 커밋되어야만 `'committed'`로 돌아간다.
+- **리뷰 & 원격 검증 결과**: Elliot 리뷰 **PASS** (P1/P2 차단 결함 0건), 원격 GitHub Actions **CI run #5 (`51780669364`, commit `99b70a7`) SUCCESS** (`npm ci`, `npm run lint`, `npm test` 28/28, `npm run build`).
+- **비차단 후속 메모**: (1) `retryDirtySectors()` Worker/UI 복구 액션 연결 여부, (2) eSIM 프로비저닝 UI 연동 후 브라우저 리로드 E2E, (3) `actions/checkout@v4`·`actions/setup-node@v4` Node 20 경고 향후 버전 확인, (4) `STORAGE_CMD.FLUSH` 지속성 보장 계약 및 `onFlush` 훅 연결 명확화.
+
 
 

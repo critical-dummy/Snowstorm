@@ -101,8 +101,8 @@
 - [x] **eSIM NVRAM 트랜잭션·검증·격리 보존**: `tx.oncomplete`/`onerror`/`onabort` Promise, 직렬 큐, `persistenceState`/`persistenceError`, `activationCode` 미저장, `CORRUPT`/`UNSUPPORTED_VERSION` 원본 보존 격리.
 - [x] **Baseband `VirtualCellMode` 분리**: `NO_SERVICE`/`SEARCHING`/`HOME`/`ROAMING`/`DENIED` 독립 제어, `simulatedNetwork: true`, 표준 경계 문구 정리.
 - [x] **`npm test` 스크립트 & `.github/workflows/ci.yml` + `package-lock.json`**: 원격 GitHub Actions **CI run #3 (`51770310027`, commit `962c963`) GREEN** (`npm ci` 177 pkgs, `lint`, `test` 28/28, `build`).
-- [x] **`PROBE READ` 하이드레이션 게이트 & UFS LBA별 독립 내구성 추적**: `shouldHydrateForCommand()`로 모든 `PROBE` 게이트, `UfsStorageDevice` LBA별 세대/실패 맵(`dirtyLbas`/`failedLbas`), `retryDirtySectors()`, `STATUS` bit4 유지 및 회귀 테스트 5종 검증(로컬 28/28 통과, `tsc --noEmit` 0 에러, `playwright-cli` 에러 0건).
-- [ ] *(남은 검증 과제)* 이번 LBA별 추적 커밋의 원격 CI 재통과 확인 및 eSIM 프로비저닝 UI 연동 후 브라우저 리로드 E2E 검증.
+- [x] **`PROBE READ` 하이드레이션 게이트 & UFS LBA별 독립 내구성 추적**: `shouldHydrateForCommand()`로 모든 `PROBE` 게이트, `UfsStorageDevice` LBA별 세대/실패 맵(`dirtyLbas`/`failedLbas`), `retryDirtySectors()`, `STATUS` bit4 유지 및 회귀 테스트 5종 검증 — **Elliot 리뷰 PASS & 원격 CI run #5 (`51780669364`, commit `99b70a7`) GREEN** (28/28, `lint`, `build`).
+- [ ] *(비차단 후속 과제)* (1) `retryDirtySectors()` Worker 커맨드/UI 복구 액션 노출 여부 결정, (2) eSIM 프로비저닝 UI 연동 후 브라우저 리로드 E2E 검증, (3) `STORAGE_CMD.FLUSH` 보장 의미 명확화 및 `onFlush` 훅 연결, (4) Actions `checkout@v4`/`setup-node@v4` Node 20 경고 호환성 점검 및 회귀 테스트 시나리오별 분리.
 
 ---
 
