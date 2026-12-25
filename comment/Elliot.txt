@@ -369,3 +369,68 @@ Recommended next order:
 
 Conclusion:
 The code changes are a strong response to the review and the principal P1 runtime/interrupt/eSIM issues appear addressed in source. The current blocking issue is CI setup, not a failing test. I would not mark the repository's verification phase complete until the lockfile is committed and the remote workflow passes.
+
+Elliot - 2026-12-25 19:30:36 KST - [Implementation Review] CI recovery and UFS persistence follow-up — commit 962c963
+
+Reviewed commit:
+- `962c9632d04f6fecfe2b4aeb1d3c8f426957310b`
+- Message: `fix(soc): fix CI lockfile, hydration gates, and UFS persistence`
+- Review type: source inspection and GitHub Actions log verification. I did not run the repository locally.
+
+Confirmed fixes:
+1. CI lockfile blocker is resolved. `package-lock.json` is now present, and the root esbuild version was aligned to `^0.28.0` to resolve the dependency peer range conflict described in the engineer update.
+2. `shouldHydrateForCommand()` now gates every PROBE, not just writes. The regression test delays the storage adapter and verifies that a PROBE READ waits until the eSIM profile and UFS sector have been restored.
+3. UFS writes now use an asynchronous serialized persistence queue. The worker receives persistence-state updates, and the UFS snapshot/MMIO status expose pending writes and persistence errors instead of silently swallowing a rejected putSector() Promise.
+
+Remote CI verification:
+- Workflow: CI, run #3
+- Run URL: https://github.com/critical-dummy/Snowstorm/actions/runs/51770310027
+- Result: SUCCESS
+- `npm ci`: passed; 177 packages installed; audit reported 0 vulnerabilities.
+- `npm run lint`: passed (`tsc --noEmit`).
+- `npm test`: passed, 28 tests, 28 pass, 0 fail, 0 skipped.
+- `npm run build`: passed; Vite production build completed.
+This is now remote GitHub Actions evidence, not merely a locally reported result.
+
+[P2 — UFS per-sector durability state can be falsely cleared by an unrelated successful write]
+
+Affected files:
+- src/soc/storage.ts: enqueuePersistence()
+- src/soc/board.test.ts: UFS persistence failures stay non-blocking while surfacing degraded state over snapshot and MMIO STATUS
+
+Observed behavior in the new regression test:
+1. The fake persistence adapter intentionally fails the write for LBA 4.
+2. The test correctly asserts that the device enters persistenceState = 'error' and exposes the failure.
+3. The test then writes an unrelated sector, LBA 5, and lets that write succeed.
+4. It expects the whole device to become 'committed', clears persistenceError, and clears STATUS_PERSISTENCE_ERROR.
+
+Why this is incorrect:
+A successful write to LBA 5 does not repair the failed LBA 4 transaction. The guest's in-memory disk contains the newer LBA 4 value, but IndexedDB may still contain the old LBA 4 sector (or no sector at all). Reporting the whole UFS device as committed after LBA 5 succeeds therefore overstates durability and hides a dirty sector.
+
+The current `persistOpSeq` and one global `persistenceError` are insufficient to represent which sector writes actually committed. eSIM can reasonably treat a later successful profile save as superseding an older failed profile save because the profile is a single record. UFS is different: writes to distinct LBAs are independent and a later success at another LBA does not supersede the failed write.
+
+Suggested repair:
+- Track dirty/failed writes by LBA (or by a per-sector generation/version).
+- On successful persistence of a given LBA, clear only that LBA's dirty/error entry, and only if the committed generation is still the latest in-memory generation for that LBA.
+- A later success on another LBA must not clear the earlier failure.
+- Derive the device-wide persistence state from the dirty/error set: `error` or `degraded` while any sector remains uncommitted; `pending` while operations remain; `committed` only when no dirty/pending entries remain.
+- Expose enough diagnostic information to identify the failed LBA(s), not only one last error string.
+- Consider a retry or explicit re-persist operation for dirty sectors. A retry should write the latest in-memory contents for each dirty LBA, not replay stale data from an older failed request.
+
+Required regression tests:
+1. Fail LBA 4, then successfully persist LBA 5. The device must remain degraded/error and continue reporting LBA 4 as dirty.
+2. Retry LBA 4 successfully. Only then may the device report committed and clear the LBA 4 failure.
+3. Fail an earlier write to LBA 4, then enqueue a newer successful write to LBA 4. After the newer generation commits, LBA 4 may be cleared from the dirty set.
+4. Fail two separate LBAs and verify that committing one does not erase the other failure.
+5. Verify that the MMIO persistence-error bit and snapshot diagnostics remain asserted while any failed LBA is still dirty.
+
+CI conclusion:
+The previous CI setup blocker is fixed and the current CI run is green. The remaining issue above is a semantic durability-reporting bug in the new UFS persistence state model, not a TypeScript/test/build failure. The test currently encodes the incorrect assumption that any later successful write clears all earlier failures; it should be changed to test per-LBA durability.
+
+Remaining verification boundary:
+- The engineer update reports a Playwright page reload confirming UFS persistence across `boot#1` -> `boot#2`. The remote CI run itself executes unit tests, type-checking, and build; it does not run this browser E2E.
+- The engineer explicitly says the eSIM provisioning UI reload E2E remains unverified.
+- I have not independently reproduced the Playwright browser run in this review.
+
+Recommended next step:
+Replace the global "last write succeeded, therefore committed" behavior with per-LBA dirty tracking, update the regression tests accordingly, and preserve the current green CI pipeline.
