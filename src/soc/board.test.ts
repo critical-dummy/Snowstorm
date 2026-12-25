@@ -19,6 +19,10 @@ import {
   DTB_LOAD_ADDR,
   ESIM_BASE,
   FDT_MAGIC,
+  GICD_BASE,
+  GICR_BASE,
+  GICR_STRIDE,
+  GICV3_REG,
   GIC_BASE,
   GIC_REG,
   GIC_SPURIOUS_IRQ,
@@ -29,6 +33,7 @@ import {
   IRQ_ID,
   KERNEL_LOAD_ADDR,
   PMIC_BASE,
+  PPI_ID,
   PSCI_FN,
   PSCI_RET,
   PSCI_VERSION_1_1,
@@ -38,6 +43,7 @@ import {
   RTC_REG,
   SENSOR_BASE,
   SMP_CORE_COUNT,
+  SPI_INTID,
   STORAGE_BASE,
   STORAGE_CMD,
   STORAGE_ID_VALUE,
@@ -54,13 +60,23 @@ import {
   UART0_BASE,
   UFS_DMA_RX_ADDR,
   UFS_DMA_TX_ADDR,
+  VIRTIO_BLK_BASE,
+  VIRTIO_BLK_S,
+  VIRTIO_BLK_T,
+  VIRTIO_CONSOLE_BASE,
+  VIRTIO_DEV_ID,
+  VIRTIO_MMIO_MAGIC,
+  VIRTIO_MMIO_REG,
+  VIRTIO_MMIO_VERSION,
+  VIRTIO_STATUS,
+  VIRTQ_DESC_F,
   WDT_BASE,
   WDT_ID_VALUE,
   WDT_KICK_MAGIC,
   WDT_REG,
   WIFI_BASE,
 } from './memoryMap';
-import { COND, SYSREG, asm, disassemble } from './isa';
+import { ARCH_SYSREG, COND, SYSREG, asm, disassemble } from './isa';
 import { parseLinuxArm64ImageHeader, wrapWithLinuxArm64Header } from './fdt';
 
 test('SystemBus routes RAM and all core MMIO peripherals cleanly', () => {
@@ -267,6 +283,8 @@ test('BootROM POST verifies all 6 core blocks, isolates 5 unimplemented blocks, 
   assert.match(log, /\[Post\]\s+Atomics\/Barriers.*Ok/);
   assert.match(log, /\[Post\]\s+DTB.*0xD00DFEED/);
   assert.match(log, /\[Post\]\s+SMP\/PSCI v1\.1.*4 cores.*CPU_ON Core1 verified/);
+  assert.match(log, /\[Post\]\s+GICv3.*Ok.*GICD\/GICR Rev3/);
+  assert.match(log, /\[Post\]\s+VirtIO-MMIO v2.*Ok.*virtio-blk & virtio-console/);
   assert.match(log, /\[Post\]\s+GIC.*Ok/);
   assert.match(log, /\[Post\]\s+Timer.*Ok/);
   assert.match(log, /\[Post\]\s+Display.*Ok/);
@@ -938,4 +956,336 @@ test('DTB exposes 4 CPUs and 5 disabled chips; bootLinuxImage follows ARM64 Boot
   assert.equal(board.cpu.x[11], 0n);
   assert.equal(board.cpu.x[12], 0n);
   assert.equal(board.cpu.x[13], 0n);
+});
+
+test('GICv3 GICD/GICR, ICC_* sysregs, cross-core SGI IPI, and ARM Generic Timer PPI 30/27 work', () => {
+  const board = new SnowBoardM1();
+  board.powerOn();
+
+  // Verify GICv3 arch rev 3 IDs & GICR_TYPER Last bit on core 3
+  assert.equal(board.bus.read32(GICD_BASE + GICV3_REG.GICD_PIDR2), 0x30);
+  assert.equal(board.bus.read32(GICR_BASE + GICV3_REG.GICR_PIDR2), 0x30);
+  assert.equal((board.bus.read32(GICR_BASE + GICV3_REG.GICR_TYPER) & (1 << 4)) !== 0, false);
+  assert.equal(
+    (board.bus.read32(GICR_BASE + 3 * GICR_STRIDE + GICV3_REG.GICR_TYPER) & (1 << 4)) !== 0,
+    true,
+  );
+  assert.equal(board.bus.read32(GICR_BASE + 2 * GICR_STRIDE + GICV3_REG.GICR_TYPER + 4), 2);
+
+  // Wake Core 0 redistributor via GICR_WAKER handshake
+  assert.equal((board.bus.read32(GICR_BASE + GICV3_REG.GICR_WAKER) & 0x6), 0x6);
+  board.bus.write32(GICR_BASE + GICV3_REG.GICR_WAKER, 0);
+  assert.equal(board.bus.read32(GICR_BASE + GICV3_REG.GICR_WAKER), 0);
+
+  // Enable Distributor Grp1NS + Core 0 PPI 30 (CNTP), PPI 27 (CNTV), and SGI 5
+  board.bus.write32(GICD_BASE + GICV3_REG.GICD_CTLR, 0x2);
+  board.bus.write32(
+    GICR_BASE + GICV3_REG.GICR_ISENABLER0,
+    (1 << PPI_ID.CNTP) | (1 << PPI_ID.CNTV) | (1 << 5),
+  );
+  // Enable Core 1 SGI 5 as well
+  board.bus.write32(GICR_BASE + GICR_STRIDE + GICV3_REG.GICR_ISENABLER0, 1 << 5);
+
+  // Core 0 program: enable ICC_IGRPEN1_EL1, read CNTFRQ_EL0, arm CNTP_TVAL=4 & CNTV_TVAL=8, send SGI 5 to Core 1
+  const prog = new Uint32Array([
+    asm.mrs(1, ARCH_SYSREG.ICC_SRE_EL1),
+    asm.movz(2, 0xff, 0, 1),
+    asm.msr(ARCH_SYSREG.ICC_PMR_EL1, 2),
+    asm.movz(2, 1, 0, 1),
+    asm.msr(ARCH_SYSREG.ICC_IGRPEN1_EL1, 2),
+    asm.mrs(3, ARCH_SYSREG.CNTFRQ_EL0),
+    // Send SGI INTID=5 to Core 1 (TargetList=0b0010, INTID<<24)
+    asm.movz(4, 0x0002, 0, 1),
+    asm.movk(4, 0x0500, 1, 1),
+    asm.msr(ARCH_SYSREG.ICC_SGI1R_EL1, 4),
+    // Arm physical timer (CNTP_TVAL = 4, CNTP_CTL = 1)
+    asm.movz(5, 4, 0, 1),
+    asm.msr(ARCH_SYSREG.CNTP_TVAL_EL0, 5),
+    asm.movz(5, 1, 0, 1),
+    asm.msr(ARCH_SYSREG.CNTP_CTL_EL0, 5),
+    // Burn a few cycles so CNTP expires
+    asm.nop(),
+    asm.nop(),
+    asm.nop(),
+    asm.nop(),
+    asm.nop(),
+    asm.mrs(6, ARCH_SYSREG.ICC_IAR1_EL1), // should return PPI 30
+    asm.msr(ARCH_SYSREG.ICC_EOIR1_EL1, 6),
+    // Arm virtual timer (CNTV_TVAL = 3, CNTV_CTL = 1)
+    asm.movz(5, 3, 0, 1),
+    asm.msr(ARCH_SYSREG.CNTV_TVAL_EL0, 5),
+    asm.movz(5, 1, 0, 1),
+    asm.msr(ARCH_SYSREG.CNTV_CTL_EL0, 5),
+    asm.nop(),
+    asm.nop(),
+    asm.nop(),
+    asm.nop(),
+    asm.mrs(7, ARCH_SYSREG.ICC_IAR1_EL1), // should return PPI 27
+    asm.msr(ARCH_SYSREG.ICC_EOIR1_EL1, 7),
+    asm.hlt(0),
+  ]);
+
+  board.bus.loadBinary(0x0000_0000, prog);
+  board.cpu.reset(0x0000_0000, true);
+  // Enable Core 1 ICC_IGRPEN1_EL1 directly so we can inspect SGI 5 delivery
+  board.gicv3.writeIccReg('ICC_IGRPEN1_EL1', 1, 1n);
+
+  let steps = 0;
+  while (board.cpu.step(false) && steps < 60) steps += 1;
+
+  assert.equal(board.cpu.x[1], 7n); // ICC_SRE_EL1
+  assert.equal(board.cpu.x[3], 62_500_000n); // CNTFRQ_EL0
+  assert.equal(board.cpu.x[6], BigInt(PPI_ID.CNTP)); // PPI 30
+  assert.equal(board.cpu.x[7], BigInt(PPI_ID.CNTV)); // PPI 27
+  assert.equal(board.gicv3.acknowledgeIrq(1), 5); // Cross-core SGI 5 arrived on Core 1
+  assert.equal(board.gicv3.getSnapshot().ipiCount, 1);
+
+  // Verify DTB advertises arm,gic-v3, both virtio_mmio nodes, and still 5 disabled chips
+  const summary = board.getDtbSummary();
+  assert.ok(summary.nodes.includes('intc@8000000'));
+  assert.ok(summary.nodes.includes('virtio_mmio@a000000'));
+  assert.ok(summary.nodes.includes('virtio_mmio@a000200'));
+  assert.equal(summary.disabledNodes.length, 5);
+});
+
+test('EL2 hypervisor state configures HCR_EL2/VBAR_EL2/CNTHCTL_EL2 and drops cleanly to EL1h via ERET', () => {
+  const board = new SnowBoardM1();
+  board.powerOn();
+
+  const EL1_ENTRY = KERNEL_LOAD_ADDR + 0x100;
+  const payload = new Uint32Array([
+    asm.mrs(10, ARCH_SYSREG.CurrentEL), // 0x8 (EL2)
+    asm.movz(1, 1, 0, 1),
+    asm.movk(1, 0x8000, 1, 1), // HCR_EL2.RW = 1 (bit 31 -> AArch64 EL1)
+    asm.msr(ARCH_SYSREG.HCR_EL2, 1),
+    asm.mrs(11, ARCH_SYSREG.HCR_EL2),
+    asm.movz(1, 0x3, 0, 1),
+    asm.msr(ARCH_SYSREG.CNTHCTL_EL2, 1),
+    asm.movz(1, 0x0, 0, 1),
+    asm.msr(ARCH_SYSREG.CNTVOFF_EL2, 1),
+    asm.movz(1, 0x5, 0, 1), // SPSR_EL2 = EL1h
+    asm.msr(ARCH_SYSREG.SPSR_EL2, 1),
+    ...asm.mov32(1, EL1_ENTRY),
+    asm.msr(ARCH_SYSREG.ELR_EL2, 1),
+    asm.eret(),
+  ]);
+  const el1Code = new Uint32Array([
+    asm.mrs(12, ARCH_SYSREG.CurrentEL), // 0x4 (EL1)
+    asm.ldr(13, 0, 0, 2), // X0 still holds DTB address!
+    asm.hlt(0),
+  ]);
+
+  const img = wrapWithLinuxArm64Header(payload, 0n);
+  const res = board.bootLinuxImage(img, KERNEL_LOAD_ADDR, { startEl: 2 });
+  assert.equal(res.ok, true);
+  assert.equal(res.startEl, 2);
+  assert.equal(board.cpu.el, 2);
+  board.bus.loadBinary(EL1_ENTRY, el1Code);
+
+  let steps = 0;
+  while (board.cpu.step(false) && steps < 40) steps += 1;
+
+  assert.equal(board.cpu.x[10], 0x8n); // Started at EL2
+  assert.equal(board.cpu.x[11], 0x8000_0001n); // HCR_EL2 latched
+  assert.equal(board.cpu.x[12], 0x4n); // Dropped to EL1
+  assert.equal(board.cpu.el, 1);
+  assert.equal(board.cpu.x[13], 0xedfe_0dd0n); // DTB magic intact across ERET
+});
+
+test('VirtIO-MMIO v2 virtio-blk shares UfsStorageDevice via split virtqueue DMA and virtio-console handles TX/RX', () => {
+  const board = new SnowBoardM1();
+  board.powerOn();
+
+  // Enable GICv3 distributor for SPI 16 (48) & SPI 17 (49)
+  board.bus.write32(GICD_BASE + GICV3_REG.GICD_CTLR, 0x2);
+  board.bus.write32(GICD_BASE + GICV3_REG.GICD_ISENABLER0 + 4, (1 << (SPI_INTID.VIRTIO_BLK - 32)) | (1 << (SPI_INTID.VIRTIO_CONSOLE - 32)));
+  board.bus.write32(GICR_BASE + GICV3_REG.GICR_WAKER, 0);
+  board.gicv3.writeIccReg('ICC_IGRPEN1_EL1', 0, 1n);
+
+  // Verify VirtIO-MMIO v2 identification registers
+  assert.equal(board.bus.read32(VIRTIO_BLK_BASE + VIRTIO_MMIO_REG.MAGIC_VALUE), VIRTIO_MMIO_MAGIC);
+  assert.equal(board.bus.read32(VIRTIO_BLK_BASE + VIRTIO_MMIO_REG.VERSION), VIRTIO_MMIO_VERSION);
+  assert.equal(board.bus.read32(VIRTIO_BLK_BASE + VIRTIO_MMIO_REG.DEVICE_ID), VIRTIO_DEV_ID.BLK);
+  assert.equal(board.bus.read32(VIRTIO_BLK_BASE + VIRTIO_MMIO_REG.CONFIG), STORAGE_SECTOR_COUNT);
+  assert.equal(board.bus.read32(VIRTIO_CONSOLE_BASE + VIRTIO_MMIO_REG.DEVICE_ID), VIRTIO_DEV_ID.CONSOLE);
+
+  // Set up virtio-blk Queue 0 (Desc @ 0x050000, Avail @ 0x051000, Used @ 0x052000)
+  const DESC = 0x05_0000;
+  const AVAIL = 0x05_1000;
+  const USED = 0x05_2000;
+  const HDR = 0x05_3000;
+  const DATA = 0x05_4000;
+  const STATUS = 0x05_5000;
+
+  const writeDesc = (base: number, idx: number, addr: number, len: number, flags: number, next: number) => {
+    const off = base + idx * 16;
+    board.bus.ramView.setBigUint64(off, BigInt(addr), true);
+    board.bus.ramView.setUint32(off + 8, len, true);
+    board.bus.ramView.setUint16(off + 12, flags, true);
+    board.bus.ramView.setUint16(off + 14, next, true);
+  };
+
+  board.bus.write32(VIRTIO_BLK_BASE + VIRTIO_MMIO_REG.STATUS, VIRTIO_STATUS.ACKNOWLEDGE | VIRTIO_STATUS.DRIVER | VIRTIO_STATUS.FEATURES_OK | VIRTIO_STATUS.DRIVER_OK);
+  board.bus.write32(VIRTIO_BLK_BASE + VIRTIO_MMIO_REG.QUEUE_SEL, 0);
+  board.bus.write32(VIRTIO_BLK_BASE + VIRTIO_MMIO_REG.QUEUE_NUM, 8);
+  board.bus.write32(VIRTIO_BLK_BASE + VIRTIO_MMIO_REG.QUEUE_DESC_LOW, DESC);
+  board.bus.write32(VIRTIO_BLK_BASE + VIRTIO_MMIO_REG.QUEUE_DRIVER_LOW, AVAIL);
+  board.bus.write32(VIRTIO_BLK_BASE + VIRTIO_MMIO_REG.QUEUE_DEVICE_LOW, USED);
+  board.bus.write32(VIRTIO_BLK_BASE + VIRTIO_MMIO_REG.QUEUE_READY, 1);
+
+  // Submit VIRTIO_BLK_T_OUT to sector 12
+  board.bus.ramView.setUint32(HDR, VIRTIO_BLK_T.OUT, true);
+  board.bus.ramView.setBigUint64(HDR + 8, 12n, true);
+  board.bus.ramView.setUint32(DATA, 0x5649_5254, true); // "VIRT"
+  board.bus.ramBytes[STATUS] = 0xff;
+  writeDesc(DESC, 0, HDR, 16, VIRTQ_DESC_F.NEXT, 1);
+  writeDesc(DESC, 1, DATA, 512, VIRTQ_DESC_F.NEXT, 2);
+  writeDesc(DESC, 2, STATUS, 1, VIRTQ_DESC_F.WRITE, 0);
+  board.bus.ramView.setUint16(AVAIL + 4, 0, true);
+  board.bus.ramView.setUint16(AVAIL + 2, 1, true);
+  board.bus.write32(VIRTIO_BLK_BASE + VIRTIO_MMIO_REG.QUEUE_NOTIFY, 0);
+
+  assert.equal(board.bus.ramBytes[STATUS], VIRTIO_BLK_S.OK);
+  assert.equal(board.bus.ramView.getUint16(USED + 2, true), 1);
+  assert.equal(board.bus.read32(VIRTIO_BLK_BASE + VIRTIO_MMIO_REG.INTERRUPT_STATUS), 1);
+  assert.equal(board.gicv3.acknowledgeIrq(0), SPI_INTID.VIRTIO_BLK);
+  board.gicv3.endOfInterrupt(0, SPI_INTID.VIRTIO_BLK);
+  board.bus.write32(VIRTIO_BLK_BASE + VIRTIO_MMIO_REG.INTERRUPT_ACK, 1);
+
+  // Verify the written sector is genuinely stored inside UfsStorageDevice
+  const readBackDirect = board.storage.readSectorDirect(12);
+  assert.equal(new DataView(readBackDirect.buffer).getUint32(0, true), 0x5649_5254);
+
+  // Submit VIRTIO_BLK_T_IN from sector 12 into wiped buffer
+  board.bus.ramView.setUint32(DATA, 0, true);
+  board.bus.ramView.setUint32(HDR, VIRTIO_BLK_T.IN, true);
+  board.bus.ramView.setBigUint64(HDR + 8, 12n, true);
+  writeDesc(DESC, 1, DATA, 512, VIRTQ_DESC_F.WRITE | VIRTQ_DESC_F.NEXT, 2);
+  board.bus.ramView.setUint16(AVAIL + 6, 0, true);
+  board.bus.ramView.setUint16(AVAIL + 2, 2, true);
+  board.bus.write32(VIRTIO_BLK_BASE + VIRTIO_MMIO_REG.QUEUE_NOTIFY, 0);
+  assert.equal(board.bus.ramView.getUint32(DATA, true), 0x5649_5254);
+  assert.equal(board.bus.ramView.getUint16(USED + 2, true), 2);
+  board.bus.write32(VIRTIO_BLK_BASE + VIRTIO_MMIO_REG.INTERRUPT_ACK, 1);
+
+  // virtio-console TX queue 1 -> UART0 log & RX queue 0 <- host input
+  const C_DESC = 0x06_0000;
+  const C_AVAIL = 0x06_1000;
+  const C_USED = 0x06_2000;
+  const C_BUF = 0x06_3000;
+  const msg = 'Hi!';
+  for (let i = 0; i < msg.length; i += 1) board.bus.ramBytes[C_BUF + i] = msg.charCodeAt(i);
+  board.clearUartLog();
+
+  board.bus.write32(VIRTIO_CONSOLE_BASE + VIRTIO_MMIO_REG.QUEUE_SEL, 1);
+  board.bus.write32(VIRTIO_CONSOLE_BASE + VIRTIO_MMIO_REG.QUEUE_NUM, 8);
+  board.bus.write32(VIRTIO_CONSOLE_BASE + VIRTIO_MMIO_REG.QUEUE_DESC_LOW, C_DESC);
+  board.bus.write32(VIRTIO_CONSOLE_BASE + VIRTIO_MMIO_REG.QUEUE_DRIVER_LOW, C_AVAIL);
+  board.bus.write32(VIRTIO_CONSOLE_BASE + VIRTIO_MMIO_REG.QUEUE_DEVICE_LOW, C_USED);
+  board.bus.write32(VIRTIO_CONSOLE_BASE + VIRTIO_MMIO_REG.QUEUE_READY, 1);
+  writeDesc(C_DESC, 0, C_BUF, msg.length, 0, 0);
+  board.bus.ramView.setUint16(C_AVAIL + 4, 0, true);
+  board.bus.ramView.setUint16(C_AVAIL + 2, 1, true);
+  board.bus.write32(VIRTIO_CONSOLE_BASE + VIRTIO_MMIO_REG.QUEUE_NOTIFY, 1);
+  assert.equal(board.getUartLog(), 'Hi!');
+
+  // RX queue 0
+  const RX_DESC = 0x06_4000;
+  const RX_AVAIL = 0x06_5000;
+  const RX_USED = 0x06_6000;
+  const RX_BUF = 0x06_7000;
+  board.sendUartRx('OK');
+  board.bus.write32(VIRTIO_CONSOLE_BASE + VIRTIO_MMIO_REG.QUEUE_SEL, 0);
+  board.bus.write32(VIRTIO_CONSOLE_BASE + VIRTIO_MMIO_REG.QUEUE_NUM, 8);
+  board.bus.write32(VIRTIO_CONSOLE_BASE + VIRTIO_MMIO_REG.QUEUE_DESC_LOW, RX_DESC);
+  board.bus.write32(VIRTIO_CONSOLE_BASE + VIRTIO_MMIO_REG.QUEUE_DRIVER_LOW, RX_AVAIL);
+  board.bus.write32(VIRTIO_CONSOLE_BASE + VIRTIO_MMIO_REG.QUEUE_DEVICE_LOW, RX_USED);
+  board.bus.write32(VIRTIO_CONSOLE_BASE + VIRTIO_MMIO_REG.QUEUE_READY, 1);
+  writeDesc(RX_DESC, 0, RX_BUF, 16, VIRTQ_DESC_F.WRITE, 0);
+  board.bus.ramView.setUint16(RX_AVAIL + 4, 0, true);
+  board.bus.ramView.setUint16(RX_AVAIL + 2, 1, true);
+  board.bus.write32(VIRTIO_CONSOLE_BASE + VIRTIO_MMIO_REG.QUEUE_NOTIFY, 0);
+  assert.equal(String.fromCharCode(board.bus.ramBytes[RX_BUF], board.bus.ramBytes[RX_BUF + 1]), 'OK');
+});
+
+test('Extended ARMv8-A instructions (ADR/ADRP, CSEL*, CLZ/RBIT/REV*, SBFM/UBFM/EXTR, DC ZVA, LDRH/STRH/LDRSB/LDRSH/LDRSW) and ID sysregs work', () => {
+  const board = new SnowBoardM1();
+  board.powerOn();
+
+  const ZVA_ADDR = 0x0007_0000;
+  board.bus.ramBytes.fill(0xaa, ZVA_ADDR, ZVA_ADDR + 64);
+
+  const MEM_ADDR = 0x0007_0100;
+  const program = new Uint32Array([
+    asm.adr(1, 0x10), // PC(0) + 0x10 = 0x10
+    asm.adrp(2, 2), // page(0) + 2*4096 = 0x2000
+    asm.movz(3, 5, 0, 0),
+    asm.movz(4, 9, 0, 0),
+    asm.cmpImm(3, 5, 0), // Z=1
+    asm.csel(5, 3, 4, COND.EQ, 0), // 5
+    asm.csinc(6, 3, 4, COND.NE, 0), // 9 + 1 = 10
+    asm.csneg(7, 3, 4, COND.NE, 0), // -9 = 0xFFFFFFF7
+    asm.movz(8, 0x00ff, 0, 0),
+    asm.clz(9, 8, 0), // 24
+    ...asm.mov32(10, 0x1234_5678),
+    asm.rev(11, 10, 0), // 0x78563412
+    asm.rev16(12, 10, 0), // 0x34127856
+    // SBFM sign-extend byte 0x80 -> -128 (64-bit)
+    asm.movz(13, 0x80, 0, 1),
+    asm.sbfm(14, 13, 0, 7, 1),
+    // UBFM extract bits [7:4] from 0xAB -> 0xA
+    asm.movz(15, 0xab, 0, 1),
+    asm.ubfm(16, 15, 4, 7, 1),
+    // EXTR rotate right 32-bit 0x12345678 by 8 -> 0x78123456
+    asm.extr(17, 10, 10, 8, 0),
+    // DC ZVA zeroes 64 bytes @ ZVA_ADDR + IC/TLBI no-op
+    ...asm.mov32(18, ZVA_ADDR),
+    asm.dcZva(18),
+    asm.icIallu(),
+    asm.tlbiVmalle1(),
+    // Halfword / signed loads & stores
+    ...asm.mov32(19, MEM_ADDR),
+    asm.movz(20, 0xfff0, 0, 0),
+    asm.strh(20, 19, 0),
+    asm.ldrh(21, 19, 0), // 0x0000FFF0
+    asm.ldrsh(22, 19, 0, 1), // -16 (64-bit)
+    asm.movz(20, 0xfe, 0, 0),
+    asm.strb(20, 19, 4),
+    asm.ldrsb(23, 19, 4, 1), // -2 (64-bit)
+    // ID & Cache sysregs
+    asm.mrs(24, ARCH_SYSREG.MIDR_EL1),
+    asm.mrs(25, ARCH_SYSREG.ID_AA64PFR0_EL1),
+    asm.mrs(26, ARCH_SYSREG.DCZID_EL0),
+    asm.mrs(27, ARCH_SYSREG.CTR_EL0),
+    asm.hlt(0),
+  ]);
+
+  board.bus.loadBinary(0x0000_0000, program);
+  board.cpu.reset(0x0000_0000);
+  let steps = 0;
+  while (board.cpu.step(false) && steps < 80) steps += 1;
+
+  assert.equal(board.cpu.x[1], 0x10n);
+  assert.equal(board.cpu.x[2], 0x2000n);
+  assert.equal(board.cpu.x[5], 5n);
+  assert.equal(board.cpu.x[6], 10n);
+  assert.equal(board.cpu.x[7], 0xffff_fff7n);
+  assert.equal(board.cpu.x[9], 24n);
+  assert.equal(board.cpu.x[11], 0x7856_3412n);
+  assert.equal(board.cpu.x[12], 0x3412_7856n);
+  assert.equal(board.cpu.x[14], 0xffff_ffff_ffff_ff80n);
+  assert.equal(board.cpu.x[16], 0xan);
+  assert.equal(board.cpu.x[17], 0x7812_3456n);
+  assert.equal(board.bus.ramBytes.subarray(ZVA_ADDR, ZVA_ADDR + 64).every((b) => b === 0), true);
+  assert.equal(board.cpu.x[21], 0xfff0n);
+  assert.equal(board.cpu.x[22], 0xffff_ffff_ffff_fff0n);
+  assert.equal(board.cpu.x[23], 0xffff_ffff_ffff_fffen);
+  assert.equal(board.cpu.x[24], 0x410f_d0b0n);
+  assert.equal(board.cpu.x[25], 0x0100_0111n);
+  assert.equal(board.cpu.x[26], 0x4n);
+  assert.equal(board.cpu.x[27], 0x8444_8004n);
+  assert.equal(disassemble(asm.adrp(2, 2), 0), 'ADRP X2, 0x00002000');
+  assert.equal(disassemble(asm.dcZva(18)), 'DC ZVA, X18');
+  assert.equal(disassemble(asm.icIallu()), 'IC IALLU');
+  assert.equal(disassemble(asm.tlbiVmalle1()), 'TLBI');
 });

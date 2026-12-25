@@ -10,7 +10,7 @@
  * and unimplemented hardware BUS_FAULT is genuinely executed by the CPU across SystemBus.
  */
 
-import { COND, SYSREG, asm } from './isa';
+import { ARCH_SYSREG, COND, SYSREG, asm } from './isa';
 import {
   AUDIO_BASE,
   BASEBAND_BASE,
@@ -26,6 +26,9 @@ import {
   DISPLAY_ID_VALUE,
   DISP_REG,
   ESIM_BASE,
+  GICD_BASE,
+  GICR_BASE,
+  GICV3_REG,
   GIC_BASE,
   GIC_REG,
   GIC_SPURIOUS_IRQ,
@@ -61,6 +64,11 @@ import {
   UART_INT_RX,
   UFS_DMA_RX_ADDR,
   UFS_DMA_TX_ADDR,
+  VIRTIO_BLK_BASE,
+  VIRTIO_CONSOLE_BASE,
+  VIRTIO_DEV_ID,
+  VIRTIO_MMIO_MAGIC,
+  VIRTIO_MMIO_REG,
   WDT_BASE,
   WDT_ID_VALUE,
   WDT_REG,
@@ -198,6 +206,10 @@ export function buildSnowstromBootFirmware(): FirmwareImage {
   const sDtbErr = addString('[Err] DTB (0x01F00000): Fail missing or invalid magic\n');
   const sSmpOk = addString('[Post] SMP/PSCI v1.1: Ok, 4 cores, CPU_ON Core1 verified\n');
   const sSmpErr = addString('[Err] SMP/PSCI v1.1: Fail secondary boot timeout\n');
+  const sGicV3Ok = addString('[Post] GICv3 (0x08000000): Ok, GICD/GICR Rev3, ICC_SRE & WAKER\n');
+  const sGicV3Err = addString('[Err] GICv3 (0x08000000): Fail PIDR2 or WAKER handshake\n');
+  const sVirtioOk = addString('[Post] VirtIO-MMIO v2: Ok, virtio-blk & virtio-console ready\n');
+  const sVirtioErr = addString('[Err] VirtIO-MMIO v2: Fail magic or device ID\n');
   const sGicOk = addString('[Post] GIC (0x10000800): Ok, IRQ1 SW pend/IAR/EOIR verified\n');
   const sGicErr = addString('[Err] GIC (0x10000800): Fail IRQ handshake mismatch\n');
   const sTimerOk = addString('[Post] Timer (0x10000C00): Ok, TIM1 countdown & IRQ1 verified\n');
@@ -419,9 +431,54 @@ export function buildSnowstromBootFirmware(): FirmwareImage {
   a.label('smp_pass');
   a.emit(...asm.mov32(0, sSmpOk));
   a.bl('uart_puts');
-  a.b('post_gic');
+  a.b('post_gicv3');
   a.label('smp_fail');
   a.emit(...asm.mov32(0, sSmpErr));
+  a.bl('uart_puts');
+
+  // 3f) GICv3 POST (GICD_PIDR2=0x30, GICR_PIDR2=0x30, ICC_SRE_EL1, GICR_WAKER handshake)
+  a.label('post_gicv3');
+  a.emit(...asm.mov32(10, GICD_BASE));
+  a.emit(...asm.mov32(11, GICV3_REG.GICD_PIDR2));
+  a.emit(asm.ldrReg(1, 10, 11, 2, 0));
+  a.emit(asm.cmpImm(1, 0x30, 0));
+  a.bCond(COND.NE, 'gicv3_fail');
+  a.emit(...asm.mov32(10, GICR_BASE));
+  a.emit(asm.ldrReg(1, 10, 11, 2, 0));
+  a.emit(asm.cmpImm(1, 0x30, 0));
+  a.bCond(COND.NE, 'gicv3_fail');
+  a.emit(asm.mrs(1, ARCH_SYSREG.ICC_SRE_EL1));
+  a.cbz(1, 'gicv3_fail', 0);
+  a.emit(asm.movz(1, 0, 0, 0));
+  a.emit(asm.str(1, 10, GICV3_REG.GICR_WAKER, 2)); // Clear ProcessorSleep
+  a.emit(asm.ldr(1, 10, GICV3_REG.GICR_WAKER, 2)); // ChildrenAsleep must clear
+  a.cbnz(1, 'gicv3_fail', 0);
+  a.emit(...asm.mov32(0, sGicV3Ok));
+  a.bl('uart_puts');
+  a.b('post_virtio');
+  a.label('gicv3_fail');
+  a.emit(...asm.mov32(0, sGicV3Err));
+  a.bl('uart_puts');
+
+  // 3g) VirtIO-MMIO v2 POST (probe virtio-blk & virtio-console magic/version/ID)
+  a.label('post_virtio');
+  a.emit(...asm.mov32(10, VIRTIO_BLK_BASE));
+  a.emit(asm.ldr(1, 10, VIRTIO_MMIO_REG.MAGIC_VALUE, 2));
+  a.emit(...asm.mov32(2, VIRTIO_MMIO_MAGIC));
+  a.emit(asm.cmpReg(1, 2, 0));
+  a.bCond(COND.NE, 'virtio_fail');
+  a.emit(asm.ldr(1, 10, VIRTIO_MMIO_REG.DEVICE_ID, 2));
+  a.emit(asm.cmpImm(1, VIRTIO_DEV_ID.BLK, 0));
+  a.bCond(COND.NE, 'virtio_fail');
+  a.emit(...asm.mov32(10, VIRTIO_CONSOLE_BASE));
+  a.emit(asm.ldr(1, 10, VIRTIO_MMIO_REG.DEVICE_ID, 2));
+  a.emit(asm.cmpImm(1, VIRTIO_DEV_ID.CONSOLE, 0));
+  a.bCond(COND.NE, 'virtio_fail');
+  a.emit(...asm.mov32(0, sVirtioOk));
+  a.bl('uart_puts');
+  a.b('post_gic');
+  a.label('virtio_fail');
+  a.emit(...asm.mov32(0, sVirtioErr));
   a.bl('uart_puts');
 
   // 4) GIC POST

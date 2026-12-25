@@ -112,7 +112,142 @@ export const AUDIO_SIZE = 0x0000_1000; // 0x1000_9000 ~ 0x1000_9FFF
 export const SENSOR_BASE = 0x1000_a000;
 export const SENSOR_SIZE = 0x0000_1000; // 0x1000_A000 ~ 0x1000_AFFF
 
-// GIC IRQ Routing Table
+// ARM GICv3 Standard Apertures (QEMU/virt-aligned physical placement below 0x1000_0000)
+export const GICD_BASE = 0x0800_0000;
+export const GICD_SIZE = 0x0001_0000; // 64 KiB Distributor
+
+export const GICR_STRIDE = 0x0002_0000; // 128 KiB per core (RD_base 64K + SGI_base 64K)
+export const GICR_BASE = 0x080a_0000;
+export const GICR_SIZE = SMP_CORE_COUNT * GICR_STRIDE; // 512 KiB for 4 cores
+
+// VirtIO-MMIO v2 (Modern) Slots
+export const VIRTIO_SIZE = 0x0000_0200; // 512B per slot
+export const VIRTIO_BLK_BASE = 0x0a00_0000; // DeviceID=2, SPI 16 (INTID 48)
+export const VIRTIO_CONSOLE_BASE = 0x0a00_0200; // DeviceID=3, SPI 17 (INTID 49)
+
+// GICv3 Architectural Register Offsets
+export const GICV3_REG = {
+  // Distributor (GICD)
+  GICD_CTLR: 0x0000,
+  GICD_TYPER: 0x0004,
+  GICD_IIDR: 0x0008,
+  GICD_IGROUPR0: 0x0080,
+  GICD_ISENABLER0: 0x0100,
+  GICD_ICENABLER0: 0x0180,
+  GICD_ISPENDR0: 0x0200,
+  GICD_ICPENDR0: 0x0280,
+  GICD_ISACTIVER0: 0x0300,
+  GICD_ICACTIVER0: 0x0380,
+  GICD_IPRIORITYR: 0x0400,
+  GICD_ICFGR: 0x0c00,
+  GICD_IROUTER: 0x6000,
+  GICD_PIDR2: 0xffe8, // 0x30 = GICv3 ArchRev 3
+  // Redistributor RD_base (+0x00000)
+  GICR_CTLR: 0x0000,
+  GICR_IIDR: 0x0004,
+  GICR_TYPER: 0x0008,
+  GICR_WAKER: 0x0014,
+  GICR_PIDR2: 0xffe8,
+  // Redistributor SGI_base (+0x10000)
+  GICR_SGI_BASE: 0x10000,
+  GICR_IGROUPR0: 0x10080,
+  GICR_ISENABLER0: 0x10100,
+  GICR_ICENABLER0: 0x10180,
+  GICR_ISPENDR0: 0x10200,
+  GICR_ICPENDR0: 0x10280,
+  GICR_ISACTIVER0: 0x10300,
+  GICR_ICACTIVER0: 0x10380,
+  GICR_IPRIORITYR: 0x10400,
+  GICR_ICFGR0: 0x10c00,
+  GICR_ICFGR1: 0x10c04,
+} as const;
+
+// ARM Generic Timer Standard PPI INTIDs (16..31)
+export const PPI_ID = {
+  CNTHP: 26, // Hypervisor physical timer (PPI 10)
+  CNTV: 27, // Virtual timer (PPI 11)
+  CNTPS: 29, // Secure physical timer (PPI 13)
+  CNTP: 30, // Non-secure EL1 physical timer (PPI 14)
+} as const;
+
+// GICv3 Shared Peripheral Interrupt (SPI) INTIDs (32+)
+export const SPI_BASE = 32;
+export const SPI_INTID = {
+  TIMER: 32, // SPI 0
+  UART0: 33, // SPI 1
+  TOUCH: 34, // SPI 2
+  STORAGE: 35, // SPI 3
+  VSYNC: 36, // SPI 4
+  VIRTIO_BLK: 48, // SPI 16
+  VIRTIO_CONSOLE: 49, // SPI 17
+} as const;
+
+// VirtIO-MMIO v2 (Modern) Constants & Register Offsets (OASIS VirtIO 1.2)
+export const VIRTIO_MMIO_MAGIC = 0x7472_6976; // "virt"
+export const VIRTIO_MMIO_VERSION = 2;
+export const VIRTIO_VENDOR_ID = 0x554d_4551; // "QEMU"
+
+export const VIRTIO_DEV_ID = {
+  BLK: 2,
+  CONSOLE: 3,
+} as const;
+
+export const VIRTIO_STATUS = {
+  ACKNOWLEDGE: 1,
+  DRIVER: 2,
+  DRIVER_OK: 4,
+  FEATURES_OK: 8,
+  DEVICE_NEEDS_RESET: 64,
+  FAILED: 128,
+} as const;
+
+export const VIRTIO_MMIO_REG = {
+  MAGIC_VALUE: 0x000,
+  VERSION: 0x004,
+  DEVICE_ID: 0x008,
+  VENDOR_ID: 0x00c,
+  DEVICE_FEATURES: 0x010,
+  DEVICE_FEATURES_SEL: 0x014,
+  DRIVER_FEATURES: 0x020,
+  DRIVER_FEATURES_SEL: 0x024,
+  QUEUE_SEL: 0x030,
+  QUEUE_NUM_MAX: 0x034,
+  QUEUE_NUM: 0x038,
+  QUEUE_READY: 0x044,
+  QUEUE_NOTIFY: 0x050,
+  INTERRUPT_STATUS: 0x060,
+  INTERRUPT_ACK: 0x064,
+  STATUS: 0x070,
+  QUEUE_DESC_LOW: 0x080,
+  QUEUE_DESC_HIGH: 0x084,
+  QUEUE_DRIVER_LOW: 0x090,
+  QUEUE_DRIVER_HIGH: 0x094,
+  QUEUE_DEVICE_LOW: 0x0a0,
+  QUEUE_DEVICE_HIGH: 0x0a4,
+  CONFIG_GENERATION: 0x0fc,
+  CONFIG: 0x100,
+} as const;
+
+export const VIRTQ_DESC_F = {
+  NEXT: 1,
+  WRITE: 2,
+  INDIRECT: 4,
+} as const;
+
+export const VIRTIO_BLK_T = {
+  IN: 0,
+  OUT: 1,
+  FLUSH: 4,
+  GET_ID: 8,
+} as const;
+
+export const VIRTIO_BLK_S = {
+  OK: 0,
+  IOERR: 1,
+  UNSUPP: 2,
+} as const;
+
+// GIC IRQ Routing Table (Legacy GICv2-inspired aperture at 0x1000_0800)
 export const IRQ_ID = {
   TIMER: 1,
   UART0: 2,
@@ -303,6 +438,7 @@ export type DeviceId =
   | 'ram'
   | 'pmic'
   | 'gic'
+  | 'gicv3'
   | 'timer'
   | 'uart0'
   | 'display'
@@ -312,6 +448,8 @@ export type DeviceId =
   | 'gpu2d'
   | 'battery'
   | 'storage'
+  | 'virtio_blk'
+  | 'virtio_console'
   | 'baseband'
   | 'esim'
   | 'wifi'

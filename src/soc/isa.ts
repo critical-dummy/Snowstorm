@@ -34,6 +34,90 @@ export const COND_NAME: Record<number, string> = {
   0xe: 'AL',
 };
 
+/** Encodes an official ARMv8-A (op0, op1, CRn, CRm, op2) 15-bit system register key matching (insn >>> 5) & 0x7fff. */
+export function sysRegEnc(op0: number, op1: number, crn: number, crm: number, op2: number): number {
+  return (
+    ((op0 & 1) << 14) |
+    ((op1 & 7) << 11) |
+    ((crn & 15) << 7) |
+    ((crm & 15) << 3) |
+    (op2 & 7)
+  );
+}
+
+/** Exact ARMv8-A architectural system register encodings (all have bit14=1 for op0=3, zero collision with legacy IDs 1..18). */
+export const ARCH_SYSREG = {
+  // ID / Cache / Thread
+  MIDR_EL1: sysRegEnc(3, 0, 0, 0, 0),
+  MPIDR_EL1: sysRegEnc(3, 0, 0, 0, 5),
+  ID_AA64PFR0_EL1: sysRegEnc(3, 0, 0, 4, 0),
+  ID_AA64DFR0_EL1: sysRegEnc(3, 0, 0, 5, 0),
+  ID_AA64ISAR0_EL1: sysRegEnc(3, 0, 0, 6, 0),
+  ID_AA64MMFR0_EL1: sysRegEnc(3, 0, 0, 7, 0),
+  ID_AA64MMFR1_EL1: sysRegEnc(3, 0, 0, 7, 1),
+  CCSIDR_EL1: sysRegEnc(3, 1, 0, 0, 0),
+  CLIDR_EL1: sysRegEnc(3, 1, 0, 0, 1),
+  CSSELR_EL1: sysRegEnc(3, 2, 0, 0, 0),
+  CTR_EL0: sysRegEnc(3, 3, 0, 0, 1),
+  DCZID_EL0: sysRegEnc(3, 3, 0, 0, 7),
+  TPIDR_EL0: sysRegEnc(3, 3, 13, 0, 2),
+  TPIDRRO_EL0: sysRegEnc(3, 3, 13, 0, 3),
+  TPIDR_EL1: sysRegEnc(3, 0, 13, 0, 4),
+  // EL1
+  SCTLR_EL1: sysRegEnc(3, 0, 1, 0, 0),
+  TTBR0_EL1: sysRegEnc(3, 0, 2, 0, 0),
+  TTBR1_EL1: sysRegEnc(3, 0, 2, 0, 1),
+  TCR_EL1: sysRegEnc(3, 0, 2, 0, 2),
+  SPSR_EL1: sysRegEnc(3, 0, 4, 0, 0),
+  ELR_EL1: sysRegEnc(3, 0, 4, 0, 1),
+  SP_EL0: sysRegEnc(3, 0, 4, 1, 0),
+  CurrentEL: sysRegEnc(3, 0, 4, 2, 2),
+  DAIF: sysRegEnc(3, 3, 4, 2, 1),
+  FPCR: sysRegEnc(3, 3, 4, 4, 0),
+  FPSR: sysRegEnc(3, 3, 4, 4, 1),
+  ESR_EL1: sysRegEnc(3, 0, 5, 2, 0),
+  FAR_EL1: sysRegEnc(3, 0, 6, 0, 0),
+  MAIR_EL1: sysRegEnc(3, 0, 10, 2, 0),
+  VBAR_EL1: sysRegEnc(3, 0, 12, 0, 0),
+  // EL2 (Hypervisor)
+  SCTLR_EL2: sysRegEnc(3, 4, 1, 0, 0),
+  HCR_EL2: sysRegEnc(3, 4, 1, 1, 0),
+  CPTR_EL2: sysRegEnc(3, 4, 1, 1, 3),
+  TTBR0_EL2: sysRegEnc(3, 4, 2, 0, 0),
+  TCR_EL2: sysRegEnc(3, 4, 2, 0, 2),
+  SPSR_EL2: sysRegEnc(3, 4, 4, 0, 0),
+  ELR_EL2: sysRegEnc(3, 4, 4, 0, 1),
+  SP_EL1: sysRegEnc(3, 4, 4, 1, 0),
+  ESR_EL2: sysRegEnc(3, 4, 5, 2, 0),
+  FAR_EL2: sysRegEnc(3, 4, 6, 0, 0),
+  MAIR_EL2: sysRegEnc(3, 4, 10, 2, 0),
+  VBAR_EL2: sysRegEnc(3, 4, 12, 0, 0),
+  TPIDR_EL2: sysRegEnc(3, 4, 13, 0, 2),
+  CNTVOFF_EL2: sysRegEnc(3, 4, 14, 0, 3),
+  CNTHCTL_EL2: sysRegEnc(3, 4, 14, 1, 0),
+  // ARM Generic Timer
+  CNTFRQ_EL0: sysRegEnc(3, 3, 14, 0, 0),
+  CNTPCT_EL0: sysRegEnc(3, 3, 14, 0, 1),
+  CNTVCT_EL0: sysRegEnc(3, 3, 14, 0, 2),
+  CNTP_TVAL_EL0: sysRegEnc(3, 3, 14, 2, 0),
+  CNTP_CTL_EL0: sysRegEnc(3, 3, 14, 2, 1),
+  CNTP_CVAL_EL0: sysRegEnc(3, 3, 14, 2, 2),
+  CNTV_TVAL_EL0: sysRegEnc(3, 3, 14, 3, 0),
+  CNTV_CTL_EL0: sysRegEnc(3, 3, 14, 3, 1),
+  CNTV_CVAL_EL0: sysRegEnc(3, 3, 14, 3, 2),
+  // GICv3 ICC_* System Registers
+  ICC_PMR_EL1: sysRegEnc(3, 0, 4, 6, 0),
+  ICC_RPR_EL1: sysRegEnc(3, 0, 12, 11, 3),
+  ICC_SGI1R_EL1: sysRegEnc(3, 0, 12, 11, 5),
+  ICC_IAR1_EL1: sysRegEnc(3, 0, 12, 12, 0),
+  ICC_EOIR1_EL1: sysRegEnc(3, 0, 12, 12, 1),
+  ICC_BPR1_EL1: sysRegEnc(3, 0, 12, 12, 3),
+  ICC_CTLR_EL1: sysRegEnc(3, 0, 12, 12, 4),
+  ICC_SRE_EL1: sysRegEnc(3, 0, 12, 12, 5),
+  ICC_IGRPEN1_EL1: sysRegEnc(3, 0, 12, 12, 7),
+  ICC_SRE_EL2: sysRegEnc(3, 4, 12, 9, 5),
+} as const;
+
 export const SYSREG = {
   ESR_EL1: 1,
   FAR_EL1: 2,
@@ -74,6 +158,7 @@ export const SYSREG_NAME: Record<number, string> = {
   16: 'MIDR_EL1',
   17: 'FPCR',
   18: 'FPSR',
+  ...Object.fromEntries(Object.entries(ARCH_SYSREG).map(([k, v]) => [v, k])),
 };
 
 // Exact ARMv8 constant encodings
@@ -653,6 +738,118 @@ export const asm = {
   vfdiv(vd: number, vn: number, vm: number, sz: 0 | 1 = 0): number {
     return (0x6e20_fc00 | (sz << 22) | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)) >>> 0;
   },
+
+  // ── PC-relative Addressing (ADR / ADRP) ──
+  adr(rd: number, byteOffset: number): number {
+    const imm = byteOffset & 0x1f_ffff;
+    const immlo = imm & 3;
+    const immhi = (imm >>> 2) & 0x7_ffff;
+    return (0x1000_0000 | (immlo << 29) | (immhi << 5) | (rd & 31)) >>> 0;
+  },
+
+  adrp(rd: number, pageOffset: number): number {
+    const imm = pageOffset & 0x1f_ffff;
+    const immlo = imm & 3;
+    const immhi = (imm >>> 2) & 0x7_ffff;
+    return (0x9000_0000 | (immlo << 29) | (immhi << 5) | (rd & 31)) >>> 0;
+  },
+
+  // ── Conditional Select (CSEL / CSINC / CSINV / CSNEG) ──
+  csel(rd: number, rn: number, rm: number, cond: CondCode, sf = 1): number {
+    return ((sf << 31) | 0x1a80_0000 | ((rm & 31) << 16) | ((cond & 0xf) << 12) | ((rn & 31) << 5) | (rd & 31)) >>> 0;
+  },
+
+  csinc(rd: number, rn: number, rm: number, cond: CondCode, sf = 1): number {
+    return ((sf << 31) | 0x1a80_0400 | ((rm & 31) << 16) | ((cond & 0xf) << 12) | ((rn & 31) << 5) | (rd & 31)) >>> 0;
+  },
+
+  csinv(rd: number, rn: number, rm: number, cond: CondCode, sf = 1): number {
+    return ((sf << 31) | 0x5a80_0000 | ((rm & 31) << 16) | ((cond & 0xf) << 12) | ((rn & 31) << 5) | (rd & 31)) >>> 0;
+  },
+
+  csneg(rd: number, rn: number, rm: number, cond: CondCode, sf = 1): number {
+    return ((sf << 31) | 0x5a80_0400 | ((rm & 31) << 16) | ((cond & 0xf) << 12) | ((rn & 31) << 5) | (rd & 31)) >>> 0;
+  },
+
+  // ── Bit Manipulation (RBIT / REV16 / REV32 / REV / CLZ) ──
+  rbit(rd: number, rn: number, sf = 1): number {
+    return ((sf << 31) | 0x5ac0_0000 | ((rn & 31) << 5) | (rd & 31)) >>> 0;
+  },
+
+  rev16(rd: number, rn: number, sf = 1): number {
+    return ((sf << 31) | 0x5ac0_0400 | ((rn & 31) << 5) | (rd & 31)) >>> 0;
+  },
+
+  rev32(rd: number, rn: number): number {
+    return (0xdac0_0800 | ((rn & 31) << 5) | (rd & 31)) >>> 0;
+  },
+
+  rev(rd: number, rn: number, sf = 1): number {
+    const base = sf ? 0xdac0_0c00 : 0x5ac0_0800;
+    return (base | ((rn & 31) << 5) | (rd & 31)) >>> 0;
+  },
+
+  clz(rd: number, rn: number, sf = 1): number {
+    return ((sf << 31) | 0x5ac0_1000 | ((rn & 31) << 5) | (rd & 31)) >>> 0;
+  },
+
+  // ── Bitfield & Extract (SBFM / BFM / UBFM / EXTR) ──
+  sbfm(rd: number, rn: number, immr: number, imms: number, sf = 1): number {
+    return ((sf << 31) | 0x1300_0000 | (sf << 22) | ((immr & 0x3f) << 16) | ((imms & 0x3f) << 10) | ((rn & 31) << 5) | (rd & 31)) >>> 0;
+  },
+
+  bfm(rd: number, rn: number, immr: number, imms: number, sf = 1): number {
+    return ((sf << 31) | 0x3300_0000 | (sf << 22) | ((immr & 0x3f) << 16) | ((imms & 0x3f) << 10) | ((rn & 31) << 5) | (rd & 31)) >>> 0;
+  },
+
+  ubfm(rd: number, rn: number, immr: number, imms: number, sf = 1): number {
+    return ((sf << 31) | 0x5300_0000 | (sf << 22) | ((immr & 0x3f) << 16) | ((imms & 0x3f) << 10) | ((rn & 31) << 5) | (rd & 31)) >>> 0;
+  },
+
+  extr(rd: number, rn: number, rm: number, imms: number, sf = 1): number {
+    return ((sf << 31) | 0x1380_0000 | (sf << 22) | ((rm & 31) << 16) | ((imms & 0x3f) << 10) | ((rn & 31) << 5) | (rd & 31)) >>> 0;
+  },
+
+  // ── Halfword / Signed Unsigned-Immediate Loads & Stores ──
+  ldrh(rt: number, rn: number, byteOffset = 0): number {
+    const imm12 = Math.floor(byteOffset / 2) & 0xfff;
+    return (0x7940_0000 | (imm12 << 10) | ((rn & 31) << 5) | (rt & 31)) >>> 0;
+  },
+
+  strh(rt: number, rn: number, byteOffset = 0): number {
+    const imm12 = Math.floor(byteOffset / 2) & 0xfff;
+    return (0x7900_0000 | (imm12 << 10) | ((rn & 31) << 5) | (rt & 31)) >>> 0;
+  },
+
+  ldrsb(rt: number, rn: number, byteOffset = 0, sf = 1): number {
+    const imm12 = byteOffset & 0xfff;
+    const opc = sf ? 0b10 : 0b11;
+    return (0x3900_0000 | (opc << 22) | (imm12 << 10) | ((rn & 31) << 5) | (rt & 31)) >>> 0;
+  },
+
+  ldrsh(rt: number, rn: number, byteOffset = 0, sf = 1): number {
+    const imm12 = Math.floor(byteOffset / 2) & 0xfff;
+    const opc = sf ? 0b10 : 0b11;
+    return (0x7900_0000 | (opc << 22) | (imm12 << 10) | ((rn & 31) << 5) | (rt & 31)) >>> 0;
+  },
+
+  ldrsw(rt: number, rn: number, byteOffset = 0): number {
+    const imm12 = Math.floor(byteOffset / 4) & 0xfff;
+    return (0xb980_0000 | (imm12 << 10) | ((rn & 31) << 5) | (rt & 31)) >>> 0;
+  },
+
+  // ── Cache / TLB Maintenance (DC ZVA, IC IALLU, TLBI VMALLE1) ──
+  dcZva(rt: number): number {
+    return (0xd50b_7420 | (rt & 31)) >>> 0;
+  },
+
+  icIallu(): number {
+    return 0xd508_751f;
+  },
+
+  tlbiVmalle1(): number {
+    return 0xd508_871f;
+  },
 };
 
 export function signExtend(value: number, bits: number): number {
@@ -964,6 +1161,60 @@ export function disassemble(raw: number, pc = 0): string {
     const rn = (w >>> 5) & 31;
     const vt = w & 31;
     return `${isLoad ? 'LDR' : 'STR'} ${p}${vt}, [${regName(rn, 1, true)}, #0x${off.toString(16).toUpperCase()}]`;
+  }
+
+  if (((w & 0xffff_ffe0) >>> 0) === 0xd50b_7420) return `DC ZVA, ${regName(w & 31, 1)}`;
+  if (w === 0xd508_751f) return 'IC IALLU';
+  if (((w & 0xfff8_f000) >>> 0) === 0xd508_8000) return 'TLBI';
+
+  // ADR / ADRP
+  if (((w & 0x1f00_0000) >>> 0) === 0x1000_0000) {
+    const op = (w >>> 31) & 1;
+    const rd = w & 31;
+    const immlo = (w >>> 29) & 3;
+    const immhi = (w >>> 5) & 0x7ffff;
+    const imm = signExtend((immhi << 2) | immlo, 21);
+    const target = op ? ((pc & ~0xfff) + imm * 4096) >>> 0 : (pc + imm) >>> 0;
+    return `${op ? 'ADRP' : 'ADR'} ${regName(rd, 1)}, 0x${target.toString(16).toUpperCase().padStart(8, '0')}`;
+  }
+
+  // CSEL / CSINC / CSINV / CSNEG
+  if (((w & 0x1fe0_0c00) >>> 0) === 0x1a80_0000) {
+    const op = (w >>> 30) & 1;
+    const op2 = (w >>> 10) & 1;
+    const rm = (w >>> 16) & 31;
+    const cond = (w >>> 12) & 0xf;
+    const rn = (w >>> 5) & 31;
+    const rd = w & 31;
+    const mnem = op === 0 ? (op2 ? 'CSINC' : 'CSEL') : op2 ? 'CSNEG' : 'CSINV';
+    return `${mnem} ${regName(rd, sf)}, ${regName(rn, sf)}, ${regName(rm, sf)}, ${COND_NAME[cond] ?? cond}`;
+  }
+
+  // RBIT / REV16 / REV32 / REV / CLZ
+  if (((w & 0x7fff_fc00) >>> 0) === 0x5ac0_0000) return `RBIT ${regName(w & 31, sf)}, ${regName((w >>> 5) & 31, sf)}`;
+  if (((w & 0x7fff_fc00) >>> 0) === 0x5ac0_0400) return `REV16 ${regName(w & 31, sf)}, ${regName((w >>> 5) & 31, sf)}`;
+  if (((w & 0x7fff_fc00) >>> 0) === 0x5ac0_0800) return `${sf ? 'REV32' : 'REV'} ${regName(w & 31, sf)}, ${regName((w >>> 5) & 31, sf)}`;
+  if (((w & 0x7fff_fc00) >>> 0) === 0x5ac0_0c00) return `REV ${regName(w & 31, sf)}, ${regName((w >>> 5) & 31, sf)}`;
+  if (((w & 0x7fff_fc00) >>> 0) === 0x5ac0_1000) return `CLZ ${regName(w & 31, sf)}, ${regName((w >>> 5) & 31, sf)}`;
+
+  // SBFM / BFM / UBFM
+  if (((w & 0x1f80_0000) >>> 0) === 0x1300_0000) {
+    const opc = (w >>> 29) & 3;
+    const immr = (w >>> 16) & 0x3f;
+    const imms = (w >>> 10) & 0x3f;
+    const rn = (w >>> 5) & 31;
+    const rd = w & 31;
+    const mnem = opc === 0 ? 'SBFM' : opc === 1 ? 'BFM' : 'UBFM';
+    return `${mnem} ${regName(rd, sf)}, ${regName(rn, sf)}, #${immr}, #${imms}`;
+  }
+
+  // EXTR
+  if (((w & 0x1fa0_0000) >>> 0) === 0x1380_0000) {
+    const rm = (w >>> 16) & 31;
+    const imms = (w >>> 10) & 0x3f;
+    const rn = (w >>> 5) & 31;
+    const rd = w & 31;
+    return `EXTR ${regName(rd, sf)}, ${regName(rn, sf)}, ${regName(rm, sf)}, #${imms}`;
   }
 
   return `.WORD 0x${w.toString(16).toUpperCase().padStart(8, '0')}`;

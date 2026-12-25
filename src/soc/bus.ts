@@ -24,6 +24,7 @@
 import { BatteryDevice } from './battery';
 import { DisplayController } from './display';
 import { GicDevice } from './gic';
+import { GicV3Device } from './gicv3';
 import { Gpu2dDevice } from './gpu2d';
 import {
   AUDIO_BASE,
@@ -43,6 +44,11 @@ import {
   DeviceState,
   ESIM_BASE,
   ESIM_SIZE,
+  GICD_BASE,
+  GICD_SIZE,
+  GICR_BASE,
+  GICR_SIZE,
+  GICR_STRIDE,
   GIC_BASE,
   GIC_SIZE,
   GPU2D_BASE,
@@ -64,6 +70,9 @@ import {
   TOUCH_SIZE,
   UART0_BASE,
   UART0_SIZE,
+  VIRTIO_BLK_BASE,
+  VIRTIO_CONSOLE_BASE,
+  VIRTIO_SIZE,
   WDT_BASE,
   WDT_SIZE,
   WIFI_BASE,
@@ -77,6 +86,7 @@ import { UfsStorageDevice } from './storage';
 import { SystemTimerDevice } from './timer';
 import { TouchController } from './touch';
 import { Uart0Device } from './uart';
+import { VirtioBlkDevice, VirtioConsoleDevice } from './virtio';
 import { WatchdogDevice } from './watchdog';
 
 interface DeviceMeta {
@@ -107,6 +117,7 @@ export class SystemBus {
 
   public readonly pmic: PmicDevice;
   public readonly gic: GicDevice;
+  public readonly gicv3: GicV3Device;
   public readonly timer: SystemTimerDevice;
   public readonly uart0: Uart0Device;
   public readonly display: DisplayController;
@@ -116,6 +127,8 @@ export class SystemBus {
   public readonly gpu2d: Gpu2dDevice;
   public readonly battery: BatteryDevice;
   public readonly storage: UfsStorageDevice;
+  public readonly virtioBlk: VirtioBlkDevice;
+  public readonly virtioConsole: VirtioConsoleDevice;
 
   private readonly devices: Record<DeviceId, DeviceMeta>;
   private readonly trace: BusTraceEntry[] = [];
@@ -129,6 +142,7 @@ export class SystemBus {
     buffer?: ArrayBuffer | SharedArrayBuffer;
     pmic: PmicDevice;
     gic: GicDevice;
+    gicv3: GicV3Device;
     timer: SystemTimerDevice;
     uart0: Uart0Device;
     display: DisplayController;
@@ -138,6 +152,8 @@ export class SystemBus {
     gpu2d: Gpu2dDevice;
     battery: BatteryDevice;
     storage: UfsStorageDevice;
+    virtioBlk: VirtioBlkDevice;
+    virtioConsole: VirtioConsoleDevice;
     onFault?: (fault: BusFault) => void;
   }) {
     if (options.buffer) {
@@ -156,6 +172,7 @@ export class SystemBus {
 
     this.pmic = options.pmic;
     this.gic = options.gic;
+    this.gicv3 = options.gicv3;
     this.timer = options.timer;
     this.uart0 = options.uart0;
     this.display = options.display;
@@ -165,6 +182,8 @@ export class SystemBus {
     this.gpu2d = options.gpu2d;
     this.battery = options.battery;
     this.storage = options.storage;
+    this.virtioBlk = options.virtioBlk;
+    this.virtioConsole = options.virtioConsole;
     this.onFault = options.onFault;
 
     this.devices = {
@@ -214,6 +233,21 @@ export class SystemBus {
         lastAccessAddr: null,
         lastFaultMsg: null,
         detail: '32 IRQ lines · Distributor + CPU IAR/EOIR active',
+      },
+      gicv3: {
+        id: 'gicv3',
+        name: 'GICv3',
+        subsystem: 'ARM GICv3 Distributor & Redistributor',
+        base: GICD_BASE,
+        size: GICD_SIZE,
+        state: 'ONLINE',
+        implemented: true,
+        readCount: 0,
+        writeCount: 0,
+        faultCount: 0,
+        lastAccessAddr: null,
+        lastFaultMsg: null,
+        detail: 'GICD 0x0800_0000 + GICR 0x080A_0000 (4 cores, ArchRev 3)',
       },
       timer: {
         id: 'timer',
@@ -350,6 +384,36 @@ export class SystemBus {
         lastFaultMsg: null,
         detail: '2048 sectors (1 MiB) DMA · GIC IRQ 4',
       },
+      virtio_blk: {
+        id: 'virtio_blk',
+        name: 'VirtIO Block',
+        subsystem: 'VirtIO-MMIO v2 Block (UFS-backed)',
+        base: VIRTIO_BLK_BASE,
+        size: VIRTIO_SIZE,
+        state: 'ONLINE',
+        implemented: true,
+        readCount: 0,
+        writeCount: 0,
+        faultCount: 0,
+        lastAccessAddr: null,
+        lastFaultMsg: null,
+        detail: 'DeviceID 2 · Split Virtqueue DMA · SPI 16 (INTID 48)',
+      },
+      virtio_console: {
+        id: 'virtio_console',
+        name: 'VirtIO Console',
+        subsystem: 'VirtIO-MMIO v2 Console (UART0-backed)',
+        base: VIRTIO_CONSOLE_BASE,
+        size: VIRTIO_SIZE,
+        state: 'ONLINE',
+        implemented: true,
+        readCount: 0,
+        writeCount: 0,
+        faultCount: 0,
+        lastAccessAddr: null,
+        lastFaultMsg: null,
+        detail: 'DeviceID 3 · Split Virtqueue TX/RX · SPI 17 (INTID 49)',
+      },
       baseband: {
         id: 'baseband',
         name: 'Baseband Modem',
@@ -483,6 +547,7 @@ export class SystemBus {
     }
     this.pmic.reset();
     this.gic.reset();
+    this.gicv3.reset();
     this.timer.reset();
     this.uart0.reset();
     this.display.reset();
@@ -490,11 +555,16 @@ export class SystemBus {
     this.wdt.reset();
     this.gpu2d.reset();
     this.storage.reset();
+    this.virtioBlk.reset();
+    this.virtioConsole.reset();
   }
 
   public getDeviceSnapshots(): DeviceSnapshot[] {
     const order: DeviceId[] = [
       'ram',
+      'gicv3',
+      'virtio_blk',
+      'virtio_console',
       'pmic',
       'gic',
       'timer',
@@ -609,6 +679,10 @@ export class SystemBus {
   private resolveDevice(address: number): DeviceMeta | null {
     const a = address >>> 0;
     if (a >= RAM_BASE && a <= RAM_END) return this.devices.ram;
+    if (a >= GICD_BASE && a < GICD_BASE + GICD_SIZE) return this.devices.gicv3;
+    if (a >= GICR_BASE && a < GICR_BASE + GICR_SIZE) return this.devices.gicv3;
+    if (a >= VIRTIO_BLK_BASE && a < VIRTIO_BLK_BASE + VIRTIO_SIZE) return this.devices.virtio_blk;
+    if (a >= VIRTIO_CONSOLE_BASE && a < VIRTIO_CONSOLE_BASE + VIRTIO_SIZE) return this.devices.virtio_console;
     if (a >= PMIC_BASE && a < PMIC_BASE + PMIC_SIZE) return this.devices.pmic;
     if (a >= GIC_BASE && a < GIC_BASE + GIC_SIZE) return this.devices.gic;
     if (a >= TIMER_BASE && a < TIMER_BASE + TIMER_SIZE) return this.devices.timer;
@@ -814,6 +888,16 @@ export class SystemBus {
       case 'gic':
         value = this.gic.read32(offset) >>> 0;
         break;
+      case 'gicv3':
+        if (addr >= GICR_BASE && addr < GICR_BASE + GICR_SIZE) {
+          const rel = addr - GICR_BASE;
+          const coreId = Math.floor(rel / GICR_STRIDE);
+          const regOff = rel % GICR_STRIDE;
+          value = this.gicv3.readGicr32(coreId, regOff) >>> 0;
+        } else {
+          value = this.gicv3.readGicd32(addr - GICD_BASE) >>> 0;
+        }
+        break;
       case 'timer':
         value = this.timer.read32(offset) >>> 0;
         break;
@@ -840,6 +924,12 @@ export class SystemBus {
         break;
       case 'storage':
         value = this.storage.read32(offset) >>> 0;
+        break;
+      case 'virtio_blk':
+        value = this.virtioBlk.read32(offset) >>> 0;
+        break;
+      case 'virtio_console':
+        value = this.virtioConsole.read32(offset) >>> 0;
         break;
     }
 
@@ -926,6 +1016,16 @@ export class SystemBus {
       case 'gic':
         this.gic.write32(offset, val);
         break;
+      case 'gicv3':
+        if (addr >= GICR_BASE && addr < GICR_BASE + GICR_SIZE) {
+          const rel = addr - GICR_BASE;
+          const coreId = Math.floor(rel / GICR_STRIDE);
+          const regOff = rel % GICR_STRIDE;
+          this.gicv3.writeGicr32(coreId, regOff, val);
+        } else {
+          this.gicv3.writeGicd32(addr - GICD_BASE, val);
+        }
+        break;
       case 'timer':
         this.timer.write32(offset, val);
         break;
@@ -969,6 +1069,12 @@ export class SystemBus {
         break;
       case 'storage':
         this.storage.write32(offset, val, this.ramBytes);
+        break;
+      case 'virtio_blk':
+        this.virtioBlk.write32(offset, val, this.ramBytes, this.ramView);
+        break;
+      case 'virtio_console':
+        this.virtioConsole.write32(offset, val, this.ramBytes, this.ramView);
         break;
     }
 

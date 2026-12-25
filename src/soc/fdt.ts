@@ -20,12 +20,17 @@ import {
   ESIM_BASE,
   ESIM_SIZE,
   FDT_MAGIC,
+  GICD_BASE,
+  GICD_SIZE,
+  GICR_BASE,
+  GICR_SIZE,
   GIC_BASE,
   GIC_SIZE,
   GPU2D_BASE,
   GPU2D_SIZE,
   IRQ_ID,
   LINUX_ARM64_IMAGE_MAGIC,
+  PPI_ID,
   RAM_BASE,
   RAM_SIZE,
   RTC_BASE,
@@ -41,6 +46,9 @@ import {
   TOUCH_SIZE,
   UART0_BASE,
   UART0_SIZE,
+  VIRTIO_BLK_BASE,
+  VIRTIO_CONSOLE_BASE,
+  VIRTIO_SIZE,
   WDT_BASE,
   WDT_SIZE,
   WIFI_BASE,
@@ -223,27 +231,65 @@ export function buildSnowBoardDtb(
   b.propReg64(RAM_BASE, RAM_SIZE);
   b.endNode();
 
-  // /interrupt-controller@10000800
-  b.beginNode('interrupt-controller@10000800');
-  b.propString('compatible', 'arm,cortex-a15-gic');
+  // /intc@8000000 — Standard ARM GICv3 Distributor + 4-core Redistributor
+  b.beginNode('intc@8000000');
+  b.propString('compatible', 'arm,gic-v3');
   b.propU32('#interrupt-cells', 3);
+  b.propU32('#address-cells', 2);
+  b.propU32('#size-cells', 2);
+  b.propU32('#redistributor-regions', 1);
   b.propBytes('interrupt-controller', []);
   b.propU32('phandle', 1);
+  b.propBytes('reg', [
+    ...u64be(BigInt(GICD_BASE)),
+    ...u64be(BigInt(GICD_SIZE)),
+    ...u64be(BigInt(GICR_BASE)),
+    ...u64be(BigInt(GICR_SIZE)),
+  ]);
+  b.endNode();
+
+  // /interrupt-controller@10000800 — Legacy SnowBoard-M1 GICv2-style controller
+  b.beginNode('interrupt-controller@10000800');
+  b.propString('compatible', 'snowboard,gic-v2');
+  b.propU32('#interrupt-cells', 3);
+  b.propBytes('interrupt-controller', []);
   b.propReg64(GIC_BASE, GIC_SIZE);
   b.endNode();
 
-  // /timer
+  // /timer — Standard ARMv8 Generic Timer (4 PPIs: CNTPS=13, CNTP=14, CNTV=11, CNTHP=10)
   b.beginNode('timer');
   b.propString('compatible', 'arm,armv8-timer');
-  b.propU32Array('interrupts', [0, IRQ_ID.TIMER, 4]);
+  b.propU32Array('interrupts', [
+    1, PPI_ID.CNTPS - 16, 0xf04,
+    1, PPI_ID.CNTP - 16, 0xf04,
+    1, PPI_ID.CNTV - 16, 0xf04,
+    1, PPI_ID.CNTHP - 16, 0xf04,
+  ]);
   b.propU32('clock-frequency', 62_500_000);
+  b.propBytes('always-on', []);
+  b.endNode();
+
+  // /virtio_mmio@a000000 — virtio-blk (SPI 16, INTID 48)
+  b.beginNode('virtio_mmio@a000000');
+  b.propString('compatible', 'virtio,mmio');
+  b.propReg64(VIRTIO_BLK_BASE, VIRTIO_SIZE);
+  b.propU32Array('interrupts', [0, 16, 1]);
+  b.propString('status', 'okay');
+  b.endNode();
+
+  // /virtio_mmio@a000200 — virtio-console (SPI 17, INTID 49)
+  b.beginNode('virtio_mmio@a000200');
+  b.propString('compatible', 'virtio,mmio');
+  b.propReg64(VIRTIO_CONSOLE_BASE, VIRTIO_SIZE);
+  b.propU32Array('interrupts', [0, 17, 1]);
+  b.propString('status', 'okay');
   b.endNode();
 
   // /pl011@10001000
   b.beginNode('pl011@10001000');
   b.propStringList('compatible', ['arm,pl011', 'arm,primecell']);
   b.propReg64(UART0_BASE, UART0_SIZE);
-  b.propU32Array('interrupts', [0, IRQ_ID.UART0, 4]);
+  b.propU32Array('interrupts', [0, 1, 4]); // SPI 1 -> INTID 33
   b.propString('status', 'okay');
   b.endNode();
 

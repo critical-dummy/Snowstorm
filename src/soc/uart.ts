@@ -88,6 +88,31 @@ export class Uart0Device {
     return this.rxFifo.length;
   }
 
+  public writeTxByteDirect(byte: number): void {
+    const b = byte & 0xff;
+    this.txBytes += 1;
+    const ch =
+      b === 0x0d
+        ? '\r'
+        : b === 0x0a
+          ? '\n'
+          : b === 0x09
+            ? '\t'
+            : b >= 0x20 && b <= 0x7e
+              ? String.fromCharCode(b)
+              : '.';
+    this.onTxChar(ch, b);
+  }
+
+  public popRxByteDirect(): number | null {
+    if (this.rxFifo.length === 0) return null;
+    const byte = this.rxFifo.shift() ?? 0;
+    this.rxBytes += 1;
+    this.onRxChanged?.(this.rxFifo.length);
+    this.syncIrq();
+    return byte & 0xff;
+  }
+
   public getStats(): { txBytes: number; rxBytes: number; rxPending: number; enabled: boolean } {
     return {
       txBytes: this.txBytes,

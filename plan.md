@@ -69,6 +69,16 @@
 
 ---
 
+## Phase 3c — GICv3 · Generic Timer(PPI) · EL2 · VirtIO-MMIO v2 · 잔여 ARMv8-A (완료 ✅)
+- [x] **GICv3 (`0x0800_0000`/`0x080A_0000`) & ARM Generic Timer (PPI)**: `GICD`(`PIDR2=0x30`, `ARE_NS`, 64 SPI), 4코어 `GICR`(`GICR_TYPER` `Last`, `GICR_WAKER`), `ICC_*` sysregs(`SGI1R_EL1` IPI 포함), 코어별 `CNTP_*`(PPI 30) / `CNTV_*`(PPI 27).
+- [x] **EL2 (Hypervisor) 부트 체인**: `startEl: 2`, `CurrentEL=0x8`, `SP_EL2`, `HCR_EL2`/`VBAR_EL2`/`CNTHCTL_EL2` 등 EL2 시스템 레지스터, `ERET`→`EL1h`(`X0` DTB 보존).
+- [x] **VirtIO-MMIO v2 (Modern)**: `virtio-blk`(`0x0A00_0000`, `UfsStorageDevice` 백엔드 공유), `virtio-console`(`0x0A00_0200`, `Uart0Device` 백엔드 공유), Split Virtqueue DMA.
+- [x] **잔여 ARMv8-A 확장**: `ADR`/`ADRP`, `CSEL`/`CSINC`/`CSINV`/`CSNEG`, `RBIT`/`REV16`/`REV32`/`REV`/`CLZ`, `SBFM`/`BFM`/`UBFM`/`EXTR`, `LDRH`/`STRH`/`LDRSB`/`LDRSH`/`LDRSW`, `DC ZVA`/`IC IALLU`/`TLBI`, `MIDR_EL1`/`ID_AA64*`/`CTR_EL0`/`DCZID_EL0`/`CLIDR_EL1`/`CCSIDR_EL1`.
+- [x] 미구현 5칩(`Baseband`/`eSIM`/`Wi-Fi`/`Audio`/`Sensor Hub`)은 여전히 DTB `status = "disabled"` 및 `BUS_FAULT` 격리 유지.
+- [x] 단위 테스트 20/20 통과 (`CSEL` 마스크 버그 수정 반영).
+
+---
+
 ## Phase 4 — Be:Comm 통신 스택 (Baseband `0x1000_6000` & eSIM `0x1000_7000`)
 **목표:** 가짜 "안테나 4칸" 없이, 실제 프로파일과 AT 핸드셰이크 결과로만 서비스 상태가 바뀌는 통신 계층 구현.
 
@@ -103,7 +113,7 @@
 
 ## 앞으로 고안해볼 설계 과제 (및 상용 커널 부팅 추가 과제)
 - UFS 1 MiB 공간 안에서 **커널 바이너리 파티션 / eSIM NVRAM 영역 / CoW 파일시스템** 구획을 어떻게 나눌지 설계.
-- 미수정 상용 ARM64 Linux/Android 커널(`init`까지 완전 부팅)을 위한 **GICv3 Redistributor & PPI 아키텍처 타이머**, **EL2(Hyp)**, **VirtIO-MMIO**, **잔여 ARMv8-A 명령어 매트릭스** 단계적 구현.
+- 실제 미수정 외부 30MB급 상용 ARM64 Linux/Android 바이너리를 `init`까지 부팅하기 위한 추가 검증 및 보완: 잔여 ARMv8-A SIMD/Crypto/LSE 변종, EL2 Stage-2 MMU, `virtio-net`/`virtio-gpu` 등, 그리고 실제 커널 바이너리 부팅 테스트.
 - `Snowstrom OS`의 `Display` 해상도를 `144×256` 그대로 둘지, `GPU2D` 성능을 고려해 `180×320` 또는 `270×480`으로 올릴지 결정.
 - `Be:Comm` 가상 eSIM 프로파일 설치 흐름을 시리얼(`UART0`) 명령으로 제공할지, 별도 OS 설정 앱 화면에서 제공할지 결정.
 

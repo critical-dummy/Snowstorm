@@ -10,6 +10,7 @@ import { DisplayController, DisplayState } from './display';
 import { FdtSummary, buildSnowBoardDtb, parseFdtSummary, parseLinuxArm64ImageHeader } from './fdt';
 import { FirmwareImage, buildSnowstromBootFirmware } from './firmware';
 import { GicDevice, GicState } from './gic';
+import { GicV3Device, GicV3Snapshot } from './gicv3';
 import { Gpu2dDevice } from './gpu2d';
 import { disassemble } from './isa';
 import {
@@ -22,6 +23,8 @@ import {
   DTB_LOAD_ADDR,
   DeviceSnapshot,
   ESIM_BASE,
+  GICD_BASE,
+  GICV3_REG,
   GIC_BASE,
   GPU2D_BASE,
   IRQ_ID,
@@ -35,10 +38,13 @@ import {
   RTC_BASE,
   SENSOR_BASE,
   SMP_CORE_COUNT,
+  SPI_INTID,
   STORAGE_BASE,
   TIMER_BASE,
   TOUCH_BASE,
   UART0_BASE,
+  VIRTIO_BLK_BASE,
+  VIRTIO_CONSOLE_BASE,
   WDT_BASE,
   WIFI_BASE,
 } from './memoryMap';
@@ -48,6 +54,7 @@ import { StorageState, UfsStorageDevice } from './storage';
 import { SystemTimerDevice, TimerState } from './timer';
 import { TouchController, TouchControllerState, TouchEventState } from './touch';
 import { Uart0Device } from './uart';
+import { VirtioBlkDevice, VirtioConsoleDevice } from './virtio';
 import { WatchdogDevice, WatchdogState } from './watchdog';
 
 export interface DisasmLine {
@@ -70,12 +77,15 @@ export interface BoardSnapshot {
   cores: Array<{ coreId: number; powered: boolean; pc: number; halted: boolean; waitingEvent: boolean }>;
   devices: DeviceSnapshot[];
   gic: GicState;
+  gicv3: GicV3Snapshot;
   timer: TimerState;
   display: DisplayState;
   touch: TouchControllerState;
   watchdog: WatchdogState;
   battery: BatteryTelemetry;
   storage: StorageState;
+  virtioBlkRequests: number;
+  virtioConsoleTxBytes: number;
   uartStats: { txBytes: number; rxBytes: number; rxPending: number; enabled: boolean };
   totalFaults: number;
   trace: BusTraceEntry[];
@@ -100,6 +110,7 @@ export class SnowBoardM1 {
   public readonly cpu: CpuCore;
   public readonly pmic: PmicDevice;
   public readonly gic: GicDevice;
+  public readonly gicv3: GicV3Device;
   public readonly timer: SystemTimerDevice;
   public readonly uart0: Uart0Device;
   public readonly display: DisplayController;
@@ -109,6 +120,8 @@ export class SnowBoardM1 {
   public readonly gpu2d: Gpu2dDevice;
   public readonly battery: BatteryDevice;
   public readonly storage: UfsStorageDevice;
+  public readonly virtioBlk: VirtioBlkDevice;
+  public readonly virtioConsole: VirtioConsoleDevice;
   public readonly firmware: FirmwareImage;
   public readonly dtb: Uint8Array;
 
@@ -136,6 +149,13 @@ export class SnowBoardM1 {
       }
     });
 
+    this.gicv3 = new GicV3Device(SMP_CORE_COUNT, (coreId, hasPending) => {
+      const target = this.cores?.[coreId];
+      if (hasPending && this.powered && target && target.waitingInterrupt) {
+        target.wakeInterrupt();
+      }
+    });
+
     this.timer = new SystemTimerDevice(this.gic);
 
     this.uart0 = new Uart0Device(
@@ -147,8 +167,10 @@ export class SnowBoardM1 {
       (asserted) => {
         if (asserted) {
           this.gic.raiseIrq(IRQ_ID.UART0);
+          this.gicv3.raiseSpi(SPI_INTID.UART0);
         } else {
           this.gic.clearIrq(IRQ_ID.UART0);
+          this.gicv3.clearSpi(SPI_INTID.UART0);
         }
       },
     );
@@ -178,10 +200,21 @@ export class SnowBoardM1 {
       onFlush: options?.onStorageFlush,
     });
 
+    this.virtioBlk = new VirtioBlkDevice(this.storage, (asserted) => {
+      if (asserted) this.gicv3.raiseSpi(SPI_INTID.VIRTIO_BLK);
+      else this.gicv3.clearSpi(SPI_INTID.VIRTIO_BLK);
+    });
+
+    this.virtioConsole = new VirtioConsoleDevice(this.uart0, (asserted) => {
+      if (asserted) this.gicv3.raiseSpi(SPI_INTID.VIRTIO_CONSOLE);
+      else this.gicv3.clearSpi(SPI_INTID.VIRTIO_CONSOLE);
+    });
+
     this.bus = new SystemBus({
       buffer: options?.buffer,
       pmic: this.pmic,
       gic: this.gic,
+      gicv3: this.gicv3,
       timer: this.timer,
       uart0: this.uart0,
       display: this.display,
@@ -191,6 +224,8 @@ export class SnowBoardM1 {
       gpu2d: this.gpu2d,
       battery: this.battery,
       storage: this.storage,
+      virtioBlk: this.virtioBlk,
+      virtioConsole: this.virtioConsole,
     });
 
     this.exclusiveMonitor = new ExclusiveMonitor();
@@ -302,7 +337,9 @@ export class SnowBoardM1 {
   public bootLinuxImage(
     imageBytes: Uint8Array,
     loadAddr = KERNEL_LOAD_ADDR,
-  ): { ok: boolean; error?: string; entryPc: number; dtbAddr: number } {
+    options?: { startEl?: 1 | 2 },
+  ): { ok: boolean; error?: string; entryPc: number; dtbAddr: number; startEl: 1 | 2 } {
+    const startEl: 1 | 2 = options?.startEl ?? 1;
     const hdr = parseLinuxArm64ImageHeader(imageBytes);
     if (!hdr.valid) {
       return {
@@ -310,6 +347,7 @@ export class SnowBoardM1 {
         error: `Invalid ARM64 Linux Image magic (got 0x${hdr.magic.toString(16).toUpperCase()})`,
         entryPc: 0,
         dtbAddr: DTB_LOAD_ADDR,
+        startEl,
       };
     }
     if (loadAddr + imageBytes.byteLength > DTB_LOAD_ADDR) {
@@ -318,6 +356,7 @@ export class SnowBoardM1 {
         error: 'Kernel image exceeds available RAM below DTB region',
         entryPc: 0,
         dtbAddr: DTB_LOAD_ADDR,
+        startEl,
       };
     }
 
@@ -331,14 +370,14 @@ export class SnowBoardM1 {
     this.bus.loadBinary(DTB_LOAD_ADDR, this.dtb);
 
     for (let i = 0; i < this.cores.length; i += 1) {
-      this.cores[i].reset(loadAddr, i === 0);
+      this.cores[i].reset(loadAddr, i === 0, startEl);
     }
     // Linux ARM64 Boot Protocol registers
     this.cpu.x[0] = BigInt(DTB_LOAD_ADDR);
     this.cpu.x[1] = 0n;
     this.cpu.x[2] = 0n;
     this.cpu.x[3] = 0n;
-    return { ok: true, entryPc: loadAddr, dtbAddr: DTB_LOAD_ADDR };
+    return { ok: true, entryPc: loadAddr, dtbAddr: DTB_LOAD_ADDR, startEl };
   }
 
   public isPowered(): boolean {
@@ -438,7 +477,7 @@ export class SnowBoardM1 {
       }
 
       if (this.cpu.waitingInterrupt) {
-        if (this.gic.hasPendingIrq()) {
+        if (this.gic.hasPendingIrq() || this.gicv3.hasPendingIrq(0)) {
           this.cpu.wakeInterrupt();
         } else if (!anySecondaryActive) {
           // Advance hardware clock/timer/watchdog/vsync while CPU sleeps in WFI
@@ -446,7 +485,7 @@ export class SnowBoardM1 {
           this.timer.tick(remaining);
           this.display.tickVsync(remaining);
           this.wdt.tick(remaining);
-          if (!this.gic.hasPendingIrq()) {
+          if (!this.gic.hasPendingIrq() && !this.gicv3.hasPendingIrq(0)) {
             break;
           }
           this.cpu.wakeInterrupt();
@@ -467,7 +506,12 @@ export class SnowBoardM1 {
           break;
         }
         // Entered WFI — allow loop to tick timer or break cleanly if secondaries are also idle
-        if (this.cpu.waitingInterrupt && !this.gic.hasPendingIrq() && !anySecondaryActive) {
+        if (
+          this.cpu.waitingInterrupt &&
+          !this.gic.hasPendingIrq() &&
+          !this.gicv3.hasPendingIrq(0) &&
+          !anySecondaryActive
+        ) {
           break;
         }
       }
@@ -583,12 +627,15 @@ export class SnowBoardM1 {
       })),
       devices: this.bus.getDeviceSnapshots(),
       gic: this.gic.getState(),
+      gicv3: this.gicv3.getSnapshot(),
       timer: this.timer.getState(),
       display: this.display.getState(),
       touch: this.touch.getState(),
       watchdog: this.wdt.getState(),
       battery: this.battery.getTelemetry(),
       storage: this.storage.getState(),
+      virtioBlkRequests: this.virtioBlk.requestsProcessed,
+      virtioConsoleTxBytes: this.virtioConsole.txBytes,
       uartStats: this.uart0.getStats(),
       totalFaults: this.bus.getTotalFaults(),
       trace: this.bus.getTrace(traceLimit),
@@ -598,6 +645,9 @@ export class SnowBoardM1 {
   }
 
   public static readonly KNOWN_PROBE_TARGETS = [
+    { label: 'GICv3 GICD_PIDR2', addr: GICD_BASE + GICV3_REG.GICD_PIDR2 },
+    { label: 'VirtIO-Blk Magic', addr: VIRTIO_BLK_BASE },
+    { label: 'VirtIO-Console Magic', addr: VIRTIO_CONSOLE_BASE },
     { label: 'PMIC BOARD_ID', addr: PMIC_BASE },
     { label: 'GIC TYPER', addr: GIC_BASE + 0x04 },
     { label: 'Timer ID', addr: TIMER_BASE },

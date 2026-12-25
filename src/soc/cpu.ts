@@ -11,6 +11,7 @@
 
 import { SystemBus } from './bus';
 import {
+  ARCH_SYSREG,
   COND,
   INSN_CLREX,
   INSN_ERET,
@@ -26,6 +27,7 @@ import {
   BOOT_VECTOR_ADDR,
   BusFault,
   BusFaultCode,
+  PPI_ID,
   RAM_SIZE,
   STACK_TOP_ADDR,
   faultCodeLabel,
@@ -45,7 +47,8 @@ export interface CpuSnapshot {
   sp: string;
   spEl0: string;
   spEl1: string;
-  el: 0 | 1;
+  spEl2: string;
+  el: 0 | 1 | 2;
   daif: number;
   vbarEl1: number;
   elrEl1: number;
@@ -152,8 +155,9 @@ export class CpuCore {
 
   public spEl0 = 0n;
   public spEl1 = BigInt(STACK_TOP_ADDR);
-  public el: 0 | 1 = 1;
-  public spSel: 0 | 1 = 1; // 0 = SP_EL0, 1 = SP_EL1
+  public spEl2 = BigInt(STACK_TOP_ADDR);
+  public el: 0 | 1 | 2 = 1;
+  public spSel: 0 | 1 | 2 = 1; // 0 = SP_EL0, 1 = SP_EL1, 2 = SP_EL2
   public daif = 0b1111; // D(3) A(2) I(1) F(0) masked at reset
 
   public vbarEl1 = 0;
@@ -164,6 +168,34 @@ export class CpuCore {
   public tcrEl1 = 0;
   public mairEl1 = 0;
   public sctlrEl1 = 0;
+
+  // EL2 (Hypervisor) registers
+  public hcrEl2 = 0n;
+  public vbarEl2 = 0;
+  public elrEl2 = 0;
+  public spsrEl2 = 0;
+  public esrEl2 = 0;
+  public farEl2 = 0;
+  public sctlrEl2 = 0;
+  public ttbr0El2 = 0;
+  public tcrEl2 = 0;
+  public mairEl2 = 0;
+  public cptrEl2 = 0;
+  public cnthctlEl2 = 0;
+  public cntvoffEl2 = 0n;
+  public tpidrEl2 = 0n;
+
+  // Thread ID & Cache Selection registers
+  public tpidrEl0 = 0n;
+  public tpidrroEl0 = 0n;
+  public tpidrEl1 = 0n;
+  public csselrEl1 = 0;
+
+  // Per-core ARM Generic Timer (Physical EL1 -> PPI 30, Virtual -> PPI 27)
+  public cntpCtl = 0;
+  public cntpCval = 0n;
+  public cntvCtl = 0;
+  public cntvCval = 0n;
 
   public pc = BOOT_VECTOR_ADDR;
   public cycles = 0;
@@ -205,27 +237,33 @@ export class CpuCore {
   }
 
   public get sp(): bigint {
-    return this.spSel === 0 ? this.spEl0 : this.spEl1;
+    if (this.spSel === 0) return this.spEl0;
+    if (this.spSel === 2) return this.spEl2;
+    return this.spEl1;
   }
 
   public set sp(value: bigint) {
     const masked = value & U64_MASK;
     if (this.spSel === 0) {
       this.spEl0 = masked;
+    } else if (this.spSel === 2) {
+      this.spEl2 = masked;
     } else {
       this.spEl1 = masked;
     }
   }
 
-  public reset(entryPc = BOOT_VECTOR_ADDR, powered = this.isPrimary): void {
+  public reset(entryPc = BOOT_VECTOR_ADDR, powered = this.isPrimary, startEl: 1 | 2 = 1): void {
     this.x.fill(0n);
     this.vBytes.fill(0);
     this.fpcr = 0;
     this.fpsr = 0;
+    const baseSp = BigInt(STACK_TOP_ADDR - this.coreId * 0x0001_0000);
     this.spEl0 = 0n;
-    this.spEl1 = BigInt(STACK_TOP_ADDR - this.coreId * 0x0001_0000);
-    this.el = 1;
-    this.spSel = 1;
+    this.spEl1 = baseSp;
+    this.spEl2 = baseSp;
+    this.el = startEl;
+    this.spSel = startEl;
     this.daif = 0b1111;
     this.vbarEl1 = 0;
     this.elrEl1 = 0;
@@ -235,6 +273,28 @@ export class CpuCore {
     this.tcrEl1 = 0;
     this.mairEl1 = 0;
     this.sctlrEl1 = 0;
+    this.hcrEl2 = 0n;
+    this.vbarEl2 = 0;
+    this.elrEl2 = 0;
+    this.spsrEl2 = 0;
+    this.esrEl2 = 0;
+    this.farEl2 = 0;
+    this.sctlrEl2 = 0;
+    this.ttbr0El2 = 0;
+    this.tcrEl2 = 0;
+    this.mairEl2 = 0;
+    this.cptrEl2 = 0;
+    this.cnthctlEl2 = 0;
+    this.cntvoffEl2 = 0n;
+    this.tpidrEl2 = 0n;
+    this.tpidrEl0 = 0n;
+    this.tpidrroEl0 = 0n;
+    this.tpidrEl1 = 0n;
+    this.csselrEl1 = 0;
+    this.cntpCtl = 0;
+    this.cntpCval = 0n;
+    this.cntvCtl = 0;
+    this.cntvCval = 0n;
     this.pc = entryPc >>> 0;
     this.cycles = 0;
     this.nzcv = { n: false, z: false, c: false, v: false };
@@ -260,6 +320,26 @@ export class CpuCore {
     }
   }
 
+  public tickGenericTimer(): void {
+    const pCnt = BigInt(this.cycles);
+    const pCond = pCnt >= this.cntpCval;
+    this.cntpCtl = (this.cntpCtl & ~0x4) | (pCond ? 0x4 : 0);
+    if ((this.cntpCtl & 1) !== 0 && (this.cntpCtl & 2) === 0 && pCond) {
+      this.bus.gicv3.raisePpi(this.coreId, PPI_ID.CNTP);
+    } else {
+      this.bus.gicv3.clearPpi(this.coreId, PPI_ID.CNTP);
+    }
+
+    const vCnt = (pCnt - this.cntvoffEl2) & U64_MASK;
+    const vCond = vCnt >= this.cntvCval;
+    this.cntvCtl = (this.cntvCtl & ~0x4) | (vCond ? 0x4 : 0);
+    if ((this.cntvCtl & 1) !== 0 && (this.cntvCtl & 2) === 0 && vCond) {
+      this.bus.gicv3.raisePpi(this.coreId, PPI_ID.CNTV);
+    } else {
+      this.bus.gicv3.clearPpi(this.coreId, PPI_ID.CNTV);
+    }
+  }
+
   public wakeEvent(): void {
     this.eventRegister = true;
     this.waitingEvent = false;
@@ -275,7 +355,10 @@ export class CpuCore {
       ((this.nzcv.z ? 1 : 0) << 30) |
       ((this.nzcv.c ? 1 : 0) << 29) |
       ((this.nzcv.v ? 1 : 0) << 28);
-    const mode = this.el === 0 ? 0x0 : this.spSel === 0 ? 0x4 : 0x5;
+    let mode = 0x5;
+    if (this.el === 0) mode = 0x0;
+    else if (this.el === 1) mode = this.spSel === 0 ? 0x4 : 0x5;
+    else mode = this.spSel === 0 ? 0x8 : 0x9;
     return (nzcvBits | ((this.daif & 0xf) << 6) | mode) >>> 0;
   }
 
@@ -295,6 +378,12 @@ export class CpuCore {
     } else if (mode === 0x4) {
       this.el = 1;
       this.spSel = 0;
+    } else if (mode === 0x8) {
+      this.el = 2;
+      this.spSel = 0;
+    } else if (mode === 0x9) {
+      this.el = 2;
+      this.spSel = 2;
     } else {
       this.el = 1;
       this.spSel = 1;
@@ -302,6 +391,19 @@ export class CpuCore {
   }
 
   private takeException(vectorOffset: number, returnPc: number, esr: number, far?: number): void {
+    const toEl2 = this.el === 2 && this.vbarEl2 !== 0;
+    if (toEl2) {
+      this.spsrEl2 = this.encodeSpsr();
+      this.elrEl2 = returnPc >>> 0;
+      this.esrEl2 = esr >>> 0;
+      if (far !== undefined) this.farEl2 = far >>> 0;
+      this.el = 2;
+      this.spSel = 2;
+      this.daif = 0b1111;
+      this.waitingInterrupt = false;
+      this.pc = (this.vbarEl2 + vectorOffset) >>> 0;
+      return;
+    }
     this.spsrEl1 = this.encodeSpsr();
     this.elrEl1 = returnPc >>> 0;
     this.esrEl1 = esr >>> 0;
@@ -580,18 +682,28 @@ export class CpuCore {
     }
   }
 
-  private execLoad(rt: number, va: number, size: number): boolean {
+  private execLoad(rt: number, va: number, size: number, signed = false, dst64 = false): boolean {
     const tr = this.translateAddress(va, 'READ');
     if (!tr.ok) {
       this.raiseMmuFault(va, 'READ', tr.faultCode!, tr.faultMsg!);
       return false;
     }
     if (size === 0) {
-      const b = this.bus.read8(tr.pa, true);
-      this.writeReg(rt, BigInt(b), 0, false);
+      const b = this.bus.read8(tr.pa, true) & 0xff;
+      const val = signed ? BigInt((b << 24) >> 24) : BigInt(b);
+      this.writeReg(rt, val, signed && dst64 ? 1 : 0, false);
+    } else if (size === 1) {
+      const pa = tr.pa >>> 0;
+      const hw =
+        pa + 2 <= RAM_SIZE
+          ? this.bus.ramView.getUint16(pa, true)
+          : (this.bus.read8(pa, false) | (this.bus.read8((pa + 1) >>> 0, false) << 8)) & 0xffff;
+      const val = signed ? BigInt((hw << 16) >> 16) : BigInt(hw);
+      this.writeReg(rt, val, signed && dst64 ? 1 : 0, false);
     } else if (size === 2) {
-      const w = this.bus.read32(tr.pa, 'READ', true);
-      this.writeReg(rt, BigInt(w >>> 0), 0, false);
+      const w = this.bus.read32(tr.pa, 'READ', true) >>> 0;
+      const val = signed ? BigInt(w | 0) : BigInt(w);
+      this.writeReg(rt, val, signed ? 1 : 0, false);
     } else if (size === 3) {
       const q = this.bus.read64(tr.pa);
       this.writeReg(rt, q, 1, false);
@@ -608,6 +720,15 @@ export class CpuCore {
     if (size === 0) {
       const v = Number(this.readReg(rt, 0, false) & 0xffn);
       this.bus.write8(tr.pa, v, true);
+    } else if (size === 1) {
+      const v = Number(this.readReg(rt, 0, false) & 0xffffn);
+      const pa = tr.pa >>> 0;
+      if (pa + 2 <= RAM_SIZE) {
+        this.bus.ramView.setUint16(pa, v, true);
+      } else {
+        this.bus.write8(pa, v & 0xff, false);
+        this.bus.write8((pa + 1) >>> 0, (v >>> 8) & 0xff, false);
+      }
     } else if (size === 2) {
       const v = Number(this.readReg(rt, 0, false) & U32_MASK) >>> 0;
       this.bus.write32(tr.pa, v, true);
@@ -629,7 +750,7 @@ export class CpuCore {
     }
 
     if (this.waitingEvent) {
-      if (this.eventRegister || this.bus.gic.hasPendingIrq()) {
+      if (this.eventRegister || this.bus.gic.hasPendingIrq() || this.bus.gicv3.hasPendingIrq(this.coreId)) {
         this.waitingEvent = false;
         this.eventRegister = false;
       } else {
@@ -638,7 +759,7 @@ export class CpuCore {
     }
 
     if (this.waitingInterrupt) {
-      if (this.bus.gic.hasPendingIrq()) {
+      if (this.bus.gic.hasPendingIrq() || this.bus.gicv3.hasPendingIrq(this.coreId)) {
         this.waitingInterrupt = false;
       } else {
         return false;
@@ -647,6 +768,7 @@ export class CpuCore {
 
     const nextCycle = this.cycles + 1;
     this.cycles = nextCycle;
+    this.tickGenericTimer();
     if (tickPeripherals) {
       this.bus.setCycle(nextCycle);
       this.bus.timer.tick(1);
@@ -658,8 +780,11 @@ export class CpuCore {
       }
     }
 
-    // Preemptive hardware IRQ trap when unmasked (DAIF.I == 0) and VBAR_EL1 is configured
-    if (this.isPrimary && this.bus.gic.hasPendingIrq() && (this.daif & 2) === 0 && this.vbarEl1 !== 0) {
+    // Preemptive hardware IRQ trap when unmasked (DAIF.I == 0) and active VBAR is configured
+    const hasPending =
+      (this.isPrimary && this.bus.gic.hasPendingIrq()) || this.bus.gicv3.hasPendingIrq(this.coreId);
+    const activeVbar = this.el === 2 ? this.vbarEl2 : this.vbarEl1;
+    if (hasPending && (this.daif & 2) === 0 && activeVbar !== 0) {
       const vecOff = this.el === 0 ? 0x480 : 0x280;
       this.takeException(vecOff, this.pc >>> 0, 0);
       return true;
@@ -736,8 +861,15 @@ export class CpuCore {
     }
 
     if (insn === INSN_ERET) {
-      this.decodeSpsr(this.spsrEl1);
-      this.pc = this.elrEl1 >>> 0;
+      if (this.el === 2) {
+        const target = this.elrEl2 >>> 0;
+        this.decodeSpsr(this.spsrEl2);
+        this.pc = target;
+      } else {
+        const target = this.elrEl1 >>> 0;
+        this.decodeSpsr(this.spsrEl1);
+        this.pc = target;
+      }
       return true;
     }
 
@@ -825,66 +957,247 @@ export class CpuCore {
       return true;
     }
 
-    // MRS Xt, sysreg
+    // DC ZVA, Xt — zeroes 64-byte cacheline and invalidates exclusive monitor
+    if (((insn & 0xffff_ffe0) >>> 0) === 0xd50b_7420) {
+      const rt = insn & 31;
+      const va = Number(this.readReg(rt, 1, false) & U32_MASK) >>> 0;
+      const tr = this.translateAddress(va, 'WRITE');
+      if (!tr.ok) {
+        this.raiseMmuFault(va, 'WRITE', tr.faultCode!, tr.faultMsg!);
+        return true;
+      }
+      const lineAddr = (tr.pa >>> 0) & ~63;
+      if (lineAddr + 64 <= RAM_SIZE) {
+        this.bus.ramBytes.fill(0, lineAddr, lineAddr + 64);
+      }
+      this.monitor.invalidateAddress(lineAddr, this.coreId);
+      this.pc = nextPc;
+      return true;
+    }
+
+    // IC IALLU / TLBI maintenance (no-op in non-cached / direct page-walk core)
+    if (insn === 0xd508_751f || ((insn & 0xfff8_f000) >>> 0) === 0xd508_8000) {
+      this.barrierCount += 1;
+      this.pc = nextPc;
+      return true;
+    }
+
+    // MRS Xt, sysreg (matches both legacy compact IDs 1..18 and real ARMv8 op0=3 encodings)
     if (((insn & 0xfff0_0000) >>> 0) === 0xd530_0000) {
       const rt = insn & 31;
       const sys = (insn >>> 5) & 0x7fff;
       let val = 0n;
       switch (sys) {
         case SYSREG.ESR_EL1:
+        case ARCH_SYSREG.ESR_EL1:
           val = BigInt(this.esrEl1 >>> 0);
           break;
         case SYSREG.FAR_EL1:
+        case ARCH_SYSREG.FAR_EL1:
           val = BigInt(this.farEl1 >>> 0);
           break;
         case SYSREG.MPIDR_EL1:
-          // Multiprocessor bit U[30]=0, Aff0[7:0]=coreId
+        case ARCH_SYSREG.MPIDR_EL1:
           val = BigInt(this.coreId & 0xff);
           break;
         case SYSREG.CNTPCT_EL0:
+        case ARCH_SYSREG.CNTPCT_EL0:
           val = BigInt(this.cycles);
           break;
+        case ARCH_SYSREG.CNTVCT_EL0:
+          val = (BigInt(this.cycles) - this.cntvoffEl2) & U64_MASK;
+          break;
         case SYSREG.CNTFRQ_EL0:
+        case ARCH_SYSREG.CNTFRQ_EL0:
           val = 62_500_000n;
           break;
+        case ARCH_SYSREG.CNTP_TVAL_EL0:
+          val = BigInt.asUintN(32, this.cntpCval - BigInt(this.cycles));
+          break;
+        case ARCH_SYSREG.CNTP_CTL_EL0:
+          val = BigInt(this.cntpCtl >>> 0);
+          break;
+        case ARCH_SYSREG.CNTP_CVAL_EL0:
+          val = this.cntpCval & U64_MASK;
+          break;
+        case ARCH_SYSREG.CNTV_TVAL_EL0:
+          val = BigInt.asUintN(32, this.cntvCval - ((BigInt(this.cycles) - this.cntvoffEl2) & U64_MASK));
+          break;
+        case ARCH_SYSREG.CNTV_CTL_EL0:
+          val = BigInt(this.cntvCtl >>> 0);
+          break;
+        case ARCH_SYSREG.CNTV_CVAL_EL0:
+          val = this.cntvCval & U64_MASK;
+          break;
         case SYSREG.MIDR_EL1:
-          val = 0x410f_d0b0n; // ARM Cortex-A76 implementer/part
+        case ARCH_SYSREG.MIDR_EL1:
+          val = 0x410f_d0b0n; // ARM Cortex-A76
+          break;
+        case ARCH_SYSREG.ID_AA64PFR0_EL1:
+          // GIC=1 (bits[27:24]), AdvSIMD=0, FP=0, EL3=0, EL2=1 (bits[11:8]), EL1=1, EL0=1
+          val = 0x0100_0111n;
+          break;
+        case ARCH_SYSREG.ID_AA64DFR0_EL1:
+          val = 0x0000_0006n; // ARMv8 Debug architecture
+          break;
+        case ARCH_SYSREG.ID_AA64ISAR0_EL1:
+          // Atomic (LSE)=2 at bits[23:20]
+          val = 0x0020_0000n;
+          break;
+        case ARCH_SYSREG.ID_AA64MMFR0_EL1:
+          // TGran4=0 (4KB supported), PARange=1 (36-bit PA), ASIDBits=2 (16-bit)
+          val = 0x0000_0021n;
+          break;
+        case ARCH_SYSREG.ID_AA64MMFR1_EL1:
+          val = 0n;
+          break;
+        case ARCH_SYSREG.CTR_EL0:
+          // CWG=4 (64B), ERG=4 (64B), DminLine=4 (64B), IminLine=4 (64B)
+          val = 0x8444_8004n;
+          break;
+        case ARCH_SYSREG.DCZID_EL0:
+          // BS=4 (16 words = 64B line), DZP=0 (DC ZVA permitted)
+          val = 0x4n;
+          break;
+        case ARCH_SYSREG.CLIDR_EL1:
+          val = 0x0a20_0023n; // L1 split I/D, L2 unified
+          break;
+        case ARCH_SYSREG.CCSIDR_EL1:
+          val = 0x700f_e01an;
+          break;
+        case ARCH_SYSREG.CSSELR_EL1:
+          val = BigInt(this.csselrEl1 >>> 0);
+          break;
+        case ARCH_SYSREG.TPIDR_EL0:
+          val = this.tpidrEl0 & U64_MASK;
+          break;
+        case ARCH_SYSREG.TPIDRRO_EL0:
+          val = this.tpidrroEl0 & U64_MASK;
+          break;
+        case ARCH_SYSREG.TPIDR_EL1:
+          val = this.tpidrEl1 & U64_MASK;
+          break;
+        case ARCH_SYSREG.CurrentEL:
+          val = BigInt((this.el & 3) << 2);
           break;
         case SYSREG.FPCR:
+        case ARCH_SYSREG.FPCR:
           val = BigInt(this.fpcr >>> 0);
           break;
         case SYSREG.FPSR:
+        case ARCH_SYSREG.FPSR:
           val = BigInt(this.fpsr >>> 0);
           break;
         case SYSREG.VBAR_EL1:
+        case ARCH_SYSREG.VBAR_EL1:
           val = BigInt(this.vbarEl1 >>> 0);
           break;
         case SYSREG.ELR_EL1:
+        case ARCH_SYSREG.ELR_EL1:
           val = BigInt(this.elrEl1 >>> 0);
           break;
         case SYSREG.SPSR_EL1:
+        case ARCH_SYSREG.SPSR_EL1:
           val = BigInt(this.spsrEl1 >>> 0);
           break;
         case SYSREG.SP_EL0:
+        case ARCH_SYSREG.SP_EL0:
           val = this.spEl0 & U64_MASK;
           break;
+        case ARCH_SYSREG.SP_EL1:
+          val = this.spEl1 & U64_MASK;
+          break;
         case SYSREG.TTBR0_EL1:
+        case ARCH_SYSREG.TTBR0_EL1:
           val = BigInt(this.ttbr0El1 >>> 0);
           break;
         case SYSREG.TTBR1_EL1:
+        case ARCH_SYSREG.TTBR1_EL1:
           val = BigInt(this.ttbr1El1 >>> 0);
           break;
         case SYSREG.TCR_EL1:
+        case ARCH_SYSREG.TCR_EL1:
           val = BigInt(this.tcrEl1 >>> 0);
           break;
         case SYSREG.MAIR_EL1:
+        case ARCH_SYSREG.MAIR_EL1:
           val = BigInt(this.mairEl1 >>> 0);
           break;
         case SYSREG.SCTLR_EL1:
+        case ARCH_SYSREG.SCTLR_EL1:
           val = BigInt(this.sctlrEl1 >>> 0);
           break;
         case SYSREG.DAIF:
+        case ARCH_SYSREG.DAIF:
           val = BigInt((this.daif & 0xf) << 6);
+          break;
+        // EL2 registers
+        case ARCH_SYSREG.HCR_EL2:
+          val = this.hcrEl2 & U64_MASK;
+          break;
+        case ARCH_SYSREG.VBAR_EL2:
+          val = BigInt(this.vbarEl2 >>> 0);
+          break;
+        case ARCH_SYSREG.ELR_EL2:
+          val = BigInt(this.elrEl2 >>> 0);
+          break;
+        case ARCH_SYSREG.SPSR_EL2:
+          val = BigInt(this.spsrEl2 >>> 0);
+          break;
+        case ARCH_SYSREG.ESR_EL2:
+          val = BigInt(this.esrEl2 >>> 0);
+          break;
+        case ARCH_SYSREG.FAR_EL2:
+          val = BigInt(this.farEl2 >>> 0);
+          break;
+        case ARCH_SYSREG.SCTLR_EL2:
+          val = BigInt(this.sctlrEl2 >>> 0);
+          break;
+        case ARCH_SYSREG.TTBR0_EL2:
+          val = BigInt(this.ttbr0El2 >>> 0);
+          break;
+        case ARCH_SYSREG.TCR_EL2:
+          val = BigInt(this.tcrEl2 >>> 0);
+          break;
+        case ARCH_SYSREG.MAIR_EL2:
+          val = BigInt(this.mairEl2 >>> 0);
+          break;
+        case ARCH_SYSREG.CPTR_EL2:
+          val = BigInt(this.cptrEl2 >>> 0);
+          break;
+        case ARCH_SYSREG.CNTHCTL_EL2:
+          val = BigInt(this.cnthctlEl2 >>> 0);
+          break;
+        case ARCH_SYSREG.CNTVOFF_EL2:
+          val = this.cntvoffEl2 & U64_MASK;
+          break;
+        case ARCH_SYSREG.TPIDR_EL2:
+          val = this.tpidrEl2 & U64_MASK;
+          break;
+        // GICv3 ICC_* system registers
+        case ARCH_SYSREG.ICC_SRE_EL1:
+          val = this.bus.gicv3.readIccReg('ICC_SRE_EL1', this.coreId);
+          break;
+        case ARCH_SYSREG.ICC_SRE_EL2:
+          val = this.bus.gicv3.readIccReg('ICC_SRE_EL2', this.coreId);
+          break;
+        case ARCH_SYSREG.ICC_PMR_EL1:
+          val = this.bus.gicv3.readIccReg('ICC_PMR_EL1', this.coreId);
+          break;
+        case ARCH_SYSREG.ICC_BPR1_EL1:
+          val = this.bus.gicv3.readIccReg('ICC_BPR1_EL1', this.coreId);
+          break;
+        case ARCH_SYSREG.ICC_CTLR_EL1:
+          val = this.bus.gicv3.readIccReg('ICC_CTLR_EL1', this.coreId);
+          break;
+        case ARCH_SYSREG.ICC_IGRPEN1_EL1:
+          val = this.bus.gicv3.readIccReg('ICC_IGRPEN1_EL1', this.coreId);
+          break;
+        case ARCH_SYSREG.ICC_IAR1_EL1:
+          val = this.bus.gicv3.readIccReg('ICC_IAR1_EL1', this.coreId);
+          break;
+        case ARCH_SYSREG.ICC_RPR_EL1:
+          val = this.bus.gicv3.readIccReg('ICC_RPR_EL1', this.coreId);
           break;
       }
       this.writeReg(rt, val, 1, false);
@@ -900,46 +1213,170 @@ export class CpuCore {
       const val32 = Number(val64 & U32_MASK) >>> 0;
       switch (sys) {
         case SYSREG.ESR_EL1:
+        case ARCH_SYSREG.ESR_EL1:
           this.esrEl1 = val32;
           break;
         case SYSREG.FAR_EL1:
+        case ARCH_SYSREG.FAR_EL1:
           this.farEl1 = val32;
           break;
         case SYSREG.VBAR_EL1:
+        case ARCH_SYSREG.VBAR_EL1:
           this.vbarEl1 = (val32 & ~0x7ff) >>> 0; // 2 KiB aligned
           break;
         case SYSREG.ELR_EL1:
+        case ARCH_SYSREG.ELR_EL1:
           this.elrEl1 = val32;
           break;
         case SYSREG.SPSR_EL1:
+        case ARCH_SYSREG.SPSR_EL1:
           this.spsrEl1 = val32;
           break;
         case SYSREG.SP_EL0:
+        case ARCH_SYSREG.SP_EL0:
           this.spEl0 = val64 & U64_MASK;
           break;
+        case ARCH_SYSREG.SP_EL1:
+          this.spEl1 = val64 & U64_MASK;
+          break;
         case SYSREG.TTBR0_EL1:
+        case ARCH_SYSREG.TTBR0_EL1:
           this.ttbr0El1 = val32;
           break;
         case SYSREG.TTBR1_EL1:
+        case ARCH_SYSREG.TTBR1_EL1:
           this.ttbr1El1 = val32;
           break;
         case SYSREG.TCR_EL1:
+        case ARCH_SYSREG.TCR_EL1:
           this.tcrEl1 = val32;
           break;
         case SYSREG.MAIR_EL1:
+        case ARCH_SYSREG.MAIR_EL1:
           this.mairEl1 = val32;
           break;
         case SYSREG.SCTLR_EL1:
+        case ARCH_SYSREG.SCTLR_EL1:
           this.sctlrEl1 = val32;
           break;
         case SYSREG.DAIF:
+        case ARCH_SYSREG.DAIF:
           this.daif = (val32 >>> 6) & 0xf;
           break;
         case SYSREG.FPCR:
+        case ARCH_SYSREG.FPCR:
           this.fpcr = val32;
           break;
         case SYSREG.FPSR:
+        case ARCH_SYSREG.FPSR:
           this.fpsr = val32;
+          break;
+        case ARCH_SYSREG.CSSELR_EL1:
+          this.csselrEl1 = val32 & 0xf;
+          break;
+        case ARCH_SYSREG.TPIDR_EL0:
+          this.tpidrEl0 = val64 & U64_MASK;
+          break;
+        case ARCH_SYSREG.TPIDRRO_EL0:
+          this.tpidrroEl0 = val64 & U64_MASK;
+          break;
+        case ARCH_SYSREG.TPIDR_EL1:
+          this.tpidrEl1 = val64 & U64_MASK;
+          break;
+        // EL2
+        case ARCH_SYSREG.HCR_EL2:
+          this.hcrEl2 = val64 & U64_MASK;
+          break;
+        case ARCH_SYSREG.VBAR_EL2:
+          this.vbarEl2 = (val32 & ~0x7ff) >>> 0;
+          break;
+        case ARCH_SYSREG.ELR_EL2:
+          this.elrEl2 = val32;
+          break;
+        case ARCH_SYSREG.SPSR_EL2:
+          this.spsrEl2 = val32;
+          break;
+        case ARCH_SYSREG.ESR_EL2:
+          this.esrEl2 = val32;
+          break;
+        case ARCH_SYSREG.FAR_EL2:
+          this.farEl2 = val32;
+          break;
+        case ARCH_SYSREG.SCTLR_EL2:
+          this.sctlrEl2 = val32;
+          break;
+        case ARCH_SYSREG.TTBR0_EL2:
+          this.ttbr0El2 = val32;
+          break;
+        case ARCH_SYSREG.TCR_EL2:
+          this.tcrEl2 = val32;
+          break;
+        case ARCH_SYSREG.MAIR_EL2:
+          this.mairEl2 = val32;
+          break;
+        case ARCH_SYSREG.CPTR_EL2:
+          this.cptrEl2 = val32;
+          break;
+        case ARCH_SYSREG.CNTHCTL_EL2:
+          this.cnthctlEl2 = val32;
+          break;
+        case ARCH_SYSREG.CNTVOFF_EL2:
+          this.cntvoffEl2 = val64 & U64_MASK;
+          break;
+        case ARCH_SYSREG.TPIDR_EL2:
+          this.tpidrEl2 = val64 & U64_MASK;
+          break;
+        // Generic Timer
+        case ARCH_SYSREG.CNTP_TVAL_EL0:
+          this.cntpCval = (BigInt(this.cycles) + BigInt.asIntN(32, val64)) & U64_MASK;
+          this.tickGenericTimer();
+          break;
+        case ARCH_SYSREG.CNTP_CTL_EL0:
+          this.cntpCtl = (this.cntpCtl & 0x4) | (val32 & 0x3);
+          this.tickGenericTimer();
+          break;
+        case ARCH_SYSREG.CNTP_CVAL_EL0:
+          this.cntpCval = val64 & U64_MASK;
+          this.tickGenericTimer();
+          break;
+        case ARCH_SYSREG.CNTV_TVAL_EL0: {
+          const vNow = (BigInt(this.cycles) - this.cntvoffEl2) & U64_MASK;
+          this.cntvCval = (vNow + BigInt.asIntN(32, val64)) & U64_MASK;
+          this.tickGenericTimer();
+          break;
+        }
+        case ARCH_SYSREG.CNTV_CTL_EL0:
+          this.cntvCtl = (this.cntvCtl & 0x4) | (val32 & 0x3);
+          this.tickGenericTimer();
+          break;
+        case ARCH_SYSREG.CNTV_CVAL_EL0:
+          this.cntvCval = val64 & U64_MASK;
+          this.tickGenericTimer();
+          break;
+        // GICv3 ICC_*
+        case ARCH_SYSREG.ICC_SRE_EL1:
+          this.bus.gicv3.writeIccReg('ICC_SRE_EL1', this.coreId, val64);
+          break;
+        case ARCH_SYSREG.ICC_SRE_EL2:
+          this.bus.gicv3.writeIccReg('ICC_SRE_EL2', this.coreId, val64);
+          break;
+        case ARCH_SYSREG.ICC_PMR_EL1:
+          this.bus.gicv3.writeIccReg('ICC_PMR_EL1', this.coreId, val64);
+          break;
+        case ARCH_SYSREG.ICC_BPR1_EL1:
+          this.bus.gicv3.writeIccReg('ICC_BPR1_EL1', this.coreId, val64);
+          break;
+        case ARCH_SYSREG.ICC_CTLR_EL1:
+          this.bus.gicv3.writeIccReg('ICC_CTLR_EL1', this.coreId, val64);
+          break;
+        case ARCH_SYSREG.ICC_IGRPEN1_EL1:
+          this.bus.gicv3.writeIccReg('ICC_IGRPEN1_EL1', this.coreId, val64);
+          break;
+        case ARCH_SYSREG.ICC_EOIR1_EL1:
+          this.bus.gicv3.writeIccReg('ICC_EOIR1_EL1', this.coreId, val64);
+          break;
+        case ARCH_SYSREG.ICC_SGI1R_EL1:
+          this.bus.gicv3.writeIccReg('ICC_SGI1R_EL1', this.coreId, val64);
           break;
       }
       this.pc = nextPc;
@@ -1160,21 +1597,24 @@ export class CpuCore {
       return true;
     }
 
-    // LDR / STR (unsigned immediate offset)
+    // LDR / STR / LDRH / STRH / LDRSB / LDRSH / LDRSW (unsigned immediate offset)
     if ((insn & 0x3f00_0000) === 0x3900_0000) {
       const size = (insn >>> 30) & 3;
       const opc = (insn >>> 22) & 3;
       const imm12 = (insn >>> 10) & 0xfff;
       const rn = (insn >>> 5) & 31;
       const rt = insn & 31;
-      const scale = size === 0 ? 1 : size === 2 ? 4 : 8;
+      const scale = 1 << size;
       const base = Number(this.readReg(rn, 1, true) & U32_MASK) >>> 0;
       const va = (base + imm12 * scale) >>> 0;
 
-      if (opc === 1) {
-        if (!this.execLoad(rt, va, size)) return true;
-      } else if (opc === 0) {
+      if (opc === 0) {
         if (!this.execStore(rt, va, size)) return true;
+      } else if (opc === 1) {
+        if (!this.execLoad(rt, va, size, false, false)) return true;
+      } else {
+        // opc=2: sign-extend to 64-bit, opc=3: sign-extend to 32-bit
+        if (!this.execLoad(rt, va, size, true, opc === 2)) return true;
       }
       this.pc = nextPc;
       return true;
@@ -1503,6 +1943,185 @@ export class CpuCore {
       return true;
     }
 
+    // ── ADR / ADRP ──
+    if (((insn & 0x1f00_0000) >>> 0) === 0x1000_0000) {
+      const isPage = ((insn >>> 31) & 1) === 1;
+      const rd = insn & 31;
+      const immlo = (insn >>> 29) & 3;
+      const immhi = (insn >>> 5) & 0x7ffff;
+      const imm = signExtend((immhi << 2) | immlo, 21);
+      const target = isPage ? ((pc & ~0xfff) + imm * 4096) >>> 0 : (pc + imm) >>> 0;
+      this.writeReg(rd, BigInt(target), 1, false);
+      this.pc = nextPc;
+      return true;
+    }
+
+    // ── Conditional Select: CSEL / CSINC / CSINV / CSNEG ──
+    if (((insn & 0x3fe0_0800) >>> 0) === 0x1a80_0000) {
+      const op = (insn >>> 30) & 1;
+      const op2 = (insn >>> 10) & 1;
+      const rm = (insn >>> 16) & 31;
+      const cond = (insn >>> 12) & 0xf;
+      const rn = (insn >>> 5) & 31;
+      const rd = insn & 31;
+      const a = this.readReg(rn, sf, false);
+      const b = this.readReg(rm, sf, false);
+      const mask = sf ? U64_MASK : U32_MASK;
+      let res: bigint;
+      if (this.evalCond(cond)) {
+        res = a;
+      } else if (op === 0 && op2 === 0) {
+        res = b; // CSEL
+      } else if (op === 0 && op2 === 1) {
+        res = (b + 1n) & mask; // CSINC
+      } else if (op === 1 && op2 === 0) {
+        res = (~b) & mask; // CSINV
+      } else {
+        res = ((~b) + 1n) & mask; // CSNEG
+      }
+      this.writeReg(rd, res, sf, false);
+      this.pc = nextPc;
+      return true;
+    }
+
+    // ── Bit Manipulation: RBIT / REV16 / REV32 / REV / CLZ ──
+    if (((insn & 0x7fff_fc00) >>> 0) >= 0x5ac0_0000 && ((insn & 0x7fff_fc00) >>> 0) <= 0x5ac0_1000) {
+      const opc = (insn >>> 10) & 0x3f;
+      const rn = (insn >>> 5) & 31;
+      const rd = insn & 31;
+      const v = this.readReg(rn, sf, false);
+      const bits = sf ? 64 : 32;
+      let res = 0n;
+      if (opc === 0) {
+        // RBIT
+        for (let i = 0; i < bits; i += 1) {
+          if (((v >> BigInt(i)) & 1n) !== 0n) {
+            res |= 1n << BigInt(bits - 1 - i);
+          }
+        }
+      } else if (opc === 1) {
+        // REV16
+        const halfwords = bits / 16;
+        for (let i = 0; i < halfwords; i += 1) {
+          const sh = BigInt(i * 16);
+          const hw = (v >> sh) & 0xffffn;
+          const swapped = ((hw & 0xffn) << 8n) | ((hw >> 8n) & 0xffn);
+          res |= swapped << sh;
+        }
+      } else if (opc === 2) {
+        // REV32 (sf=1) or REV (sf=0)
+        if (sf) {
+          for (let w = 0; w < 2; w += 1) {
+            const sh = BigInt(w * 32);
+            const word = Number((v >> sh) & 0xffff_ffffn) >>> 0;
+            const sw =
+              (((word & 0xff) << 24) |
+                ((word & 0xff00) << 8) |
+                ((word >>> 8) & 0xff00) |
+                ((word >>> 24) & 0xff)) >>>
+              0;
+            res |= BigInt(sw) << sh;
+          }
+        } else {
+          const word = Number(v & 0xffff_ffffn) >>> 0;
+          const sw =
+            (((word & 0xff) << 24) |
+              ((word & 0xff00) << 8) |
+              ((word >>> 8) & 0xff00) |
+              ((word >>> 24) & 0xff)) >>>
+            0;
+          res = BigInt(sw);
+        }
+      } else if (opc === 3 && sf) {
+        // REV (64-bit)
+        for (let b = 0; b < 8; b += 1) {
+          const byte = (v >> BigInt(b * 8)) & 0xffn;
+          res |= byte << BigInt((7 - b) * 8);
+        }
+      } else if (opc === 4) {
+        // CLZ
+        let count = 0;
+        for (let i = bits - 1; i >= 0; i -= 1) {
+          if (((v >> BigInt(i)) & 1n) === 0n) count += 1;
+          else break;
+        }
+        res = BigInt(count);
+      }
+      this.writeReg(rd, res, sf, false);
+      this.pc = nextPc;
+      return true;
+    }
+
+    // ── Bitfield: SBFM / BFM / UBFM ──
+    if (((insn & 0x1f80_0000) >>> 0) === 0x1300_0000) {
+      const opc = (insn >>> 29) & 3;
+      const immr = (insn >>> 16) & 0x3f;
+      const imms = (insn >>> 10) & 0x3f;
+      const rn = (insn >>> 5) & 31;
+      const rd = insn & 31;
+      const width = sf ? 64 : 32;
+      const mask = (1n << BigInt(width)) - 1n;
+      const src = this.readReg(rn, sf, false) & mask;
+      const dstOld = this.readReg(rd, sf, false) & mask;
+      const r = immr % width;
+      const s = imms % width;
+      // Rotate right by r
+      const ror = r === 0 ? src : ((src >> BigInt(r)) | (src << BigInt(width - r))) & mask;
+      let res = 0n;
+      if (s >= r) {
+        const len = s - r + 1;
+        const fieldMask = ((1n << BigInt(len)) - 1n) << BigInt(0);
+        const extracted = ror & fieldMask;
+        if (opc === 0) {
+          // SBFM: sign-extend from bit s-r
+          const signBit = 1n << BigInt(len - 1);
+          res = (extracted & signBit) !== 0n ? (extracted | (~fieldMask & mask)) : extracted;
+        } else if (opc === 2) {
+          // UBFM
+          res = extracted;
+        } else {
+          // BFM: insert into [s-r:0]
+          res = (dstOld & ~fieldMask) | extracted;
+        }
+      } else {
+        // Wrap-around case (used by LSL/SBFIZ/UBFIZ/BFI)
+        const lsb = width - r;
+        const len = s + 1;
+        const bitsMask = (1n << BigInt(len)) - 1n;
+        const shifted = ((src & bitsMask) << BigInt(lsb)) & mask;
+        const destMask = (bitsMask << BigInt(lsb)) & mask;
+        if (opc === 0) {
+          const signBit = 1n << BigInt(s);
+          const signExt = (src & signBit) !== 0n ? (~((1n << BigInt(lsb + len)) - 1n) & mask) : 0n;
+          res = (shifted | signExt) & mask;
+        } else if (opc === 2) {
+          res = shifted;
+        } else {
+          res = (dstOld & ~destMask) | shifted;
+        }
+      }
+      this.writeReg(rd, res, sf, false);
+      this.pc = nextPc;
+      return true;
+    }
+
+    // ── EXTR (Extract register / ROR alias) ──
+    if (((insn & 0x1fa0_0000) >>> 0) === 0x1380_0000) {
+      const rm = (insn >>> 16) & 31;
+      const imms = (insn >>> 10) & 0x3f;
+      const rn = (insn >>> 5) & 31;
+      const rd = insn & 31;
+      const width = sf ? 64 : 32;
+      const mask = (1n << BigInt(width)) - 1n;
+      const lsb = imms % width;
+      const hi = this.readReg(rn, sf, false) & mask;
+      const lo = this.readReg(rm, sf, false) & mask;
+      const res = lsb === 0 ? lo : (((lo >> BigInt(lsb)) | (hi << BigInt(width - lsb))) & mask);
+      this.writeReg(rd, res, sf, false);
+      this.pc = nextPc;
+      return true;
+    }
+
     // Unknown opcode -> raise fault and halt cleanly
     this.halted = true;
     this.esrEl1 = (0x00 << 26) | (insn & 0xffff);
@@ -1535,6 +2154,7 @@ export class CpuCore {
       sp: `0x${(this.sp & U64_MASK).toString(16).toUpperCase().padStart(16, '0')}`,
       spEl0: `0x${(this.spEl0 & U64_MASK).toString(16).toUpperCase().padStart(16, '0')}`,
       spEl1: `0x${(this.spEl1 & U64_MASK).toString(16).toUpperCase().padStart(16, '0')}`,
+      spEl2: `0x${(this.spEl2 & U64_MASK).toString(16).toUpperCase().padStart(16, '0')}`,
       el: this.el,
       daif: this.daif,
       vbarEl1: this.vbarEl1 >>> 0,

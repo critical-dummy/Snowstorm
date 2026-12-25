@@ -198,4 +198,33 @@
 - **Linux ARM64 `Image` 규약**: 오프셋 `0x38`에 `"ARM\x64"` (`0x644D5241`) 매직 검증, `code0`에서 헤더(64B)를 건너뛰어 본문 진입. 부트로더는 **EL1h, MMU 비활성, DAIF 마스크, `X0 = DTB 물리 주소`, `X1 = X2 = X3 = 0`** 상태로 커널에 진입한다.
 
 ### 7.4 상용 미수정 리눅스/안드로이드 바이너리 부팅을 위해 추가로 필요한 영역 (정직한 한계)
-- 현재 보드는 커널 진입 규약, 4코어 SMP/PSCI v1.1, FPU/NEON 핵심 연산, 원자적/배리어 연산, 4KB MMU, DTB 적재를 갖추었으나, **실제 미수정 수십 MB급 상용 Linux/AOSP 바이너리**를 `init`까지 완전히 부팅시키려면 나머지 방대한 ARMv8-A 전체 명령어 매트릭스(SIMD/크립토/CAS/LSE 전체 변종), **GICv3 Redistributor & PPI 타이머(CNTV/CNTP)**, **EL2(Hyp) 모드**, 그리고 **VirtIO-MMIO 블록/네트워크 드라이버** 계층이 추가로 구현되어야 한다.
+- (참고: 아래 8장에서 GICv3/PPI 타이머, EL2, VirtIO-MMIO v2, 추가 ARMv8-A 명령어/ID 레지스터는 구현 완료. 남은 진짜 격차는 8.5절 참고.)
+
+---
+
+## 8. GICv3 · ARM Generic Timer(PPI) · EL2 · VirtIO-MMIO v2 · 잔여 ARMv8-A 확장 노트
+
+### 8.1 GICv3 Distributor / Redistributor & `ICC_*` 시스템 레지스터
+- **GICD (`0x0800_0000`, 64 KiB)**: `PIDR2 = 0x30`(ArchRev=3), `ARE_NS`(bit 4) 고정. 64개 SPI(`INTID 32..95`) 지원 — `IGROUPR`, `ISENABLER`, `ICENABLER`, `ISPENDR`, `ICPENDR`, `ISACTIVER`, `ICACTIVER`, `IPRIORITYR`, `ICFGR`, `IROUTER`.
+- **GICR (`0x080A_0000`, 4코어 × `0x20000`)**: 코어당 `RD_base` + `SGI_base(+0x10000)`. `GICR_TYPER`는 `Aff0 = coreId`, 마지막 코어(core 3)에 `Last` 비트를 세팅하고, `GICR_WAKER`는 `ProcessorSleep` 클리어 시 `ChildrenAsleep` 핸드셰이크를 완료한다. `PIDR2 = 0x30`.
+- **CPU Interface (`ICC_*` sysregs)**: `ICC_SRE_EL1`/`EL2`, `ICC_PMR_EL1`, `ICC_BPR1_EL1`, `ICC_CTLR_EL1`, `ICC_IGRPEN1_EL1`, `ICC_IAR1_EL1`, `ICC_EOIR1_EL1`, `ICC_RPR_EL1`, `ICC_SGI1R_EL1`(코어 간 IPI).
+
+### 8.2 코어별 ARM Generic Timer (PPI)
+- `CNTP_*`(`CTL`/`TVAL`/`CVAL`) → **PPI 30**, `CNTV_*` → **PPI 27**, (`CNTHP=26`, `CNTPS=29`). DTB `/timer` 노드에 4개 PPI를 `<1, ppi-16, 0xf04>` 형식으로 모두 노출한다.
+- 기존 레거시 System Timer(`0x1000_0C00`)와 병존하며, `CNTFRQ_EL0 = 62.5MHz` 기준 코어별 `tickGenericTimer()`가 매 사이클 카운트다운 후 GICv3 Redistributor에 PPI를 어서트한다.
+
+### 8.3 EL2 (Hypervisor) 부트 체인
+- `CpuCore.reset(entryPc, powered, startEl: 1 | 2 = 1)`로 EL2 진입 지원(`CurrentEL = 0x8`, `SP_EL2` 뱅크).
+- `HCR_EL2`, `VBAR_EL2`, `ELR_EL2`, `SPSR_EL2`, `ESR_EL2`, `FAR_EL2`, `SCTLR_EL2`, `TTBR0_EL2`, `TCR_EL2`, `MAIR_EL2`, `CPTR_EL2`, `CNTHCTL_EL2`, `CNTVOFF_EL2`, `TPIDR_EL2`, `SP_EL1` 구현.
+- `EL2h`/`EL2t` `SPSR` 인코딩·디코딩 및 `ERET` 시 `EL1h`(`CurrentEL = 0x4`)로 드롭하면서 `X0` DTB 포인터를 그대로 보존한다.
+
+### 8.4 VirtIO-MMIO v2 (Modern) & Split Virtqueue DMA
+- **virtio-blk (`0x0A00_0000`, DeviceID=2, SPI 48)**: `READ(0)` / `WRITE(1)` / `FLUSH(4)` 요청을 Split Virtqueue(Descriptor/Available/Used Ring, `NEXT=1`/`WRITE=2`) DMA로 처리해 기존 `UfsStorageDevice` 백엔드(`writeSectorDirect`/`flushDirect` 등)와 같은 디스크 이미지 및 IndexedDB 영속성을 공유한다.
+- **virtio-console (`0x0A00_0200`, DeviceID=3, SPI 49)**: Q0(RX), Q1(TX)를 기존 `Uart0Device`와 직접 연결(`writeTxByteDirect`/`popRxByteDirect`).
+
+### 8.5 MRS/MSR `op0=3` 인코딩 및 방금 잡은 버그 메모
+- `MRS`=`0xD530_0000`(op0=2)/`0xD538_0000`(op0=3), `MSR`=`0xD510_0000`/`0xD518_0000`. `(insn >>> 5) & 0x7fff`에서 `op0[0]`이 비트 14에 위치하므로 레거시 `SYSREG`(1..18)와 실제 ARMv8-A `ARCH_SYSREG`(≥ `0x4000`)는 겹치지 않는다.
+- **CSEL/CSINC/CSINV/CSNEG 디코드 마스크 교훈**: `0x1fe0_0c00`을 쓰면 비트 10(`op2[0]`)까지 `0`으로 강제해 `CSINC`/`CSNEG`가 조용히 미매칭되어 `0n`이 남았다. **`0x3fe0_0800`**으로 고쳐 비트 29(`S=0`)와 비트 11(`op2[1]=0`)만 고정하고 비트 10(`op2[0]`)은 자유롭게 열어야 정상이다. (진짜 1비트 때문에 한참 멍때릴 뻔했네. 역시 단위 테스트가 살렸다.)
+- **정직한 남은 격차 (외부 30MB급 미수정 Linux/AOSP 실바이너리 기준)**:
+  - 아직 미구현된 잔여 ARMv8-A SIMD/Crypto/SVE/LSE/Atomic 세부 변종 전체 매트릭스, EL2 Stage-2 MMU 및 완전한 하드웨어 캐시/TLB 유지보수 시맨틱, virtio-net/GPU/PCIe, 그리고 **실제 외부 30MB급 상용 Linux/AOSP 커널 바이너리를 올려 끝까지 실행해 본 실측 검증**은 아직 남아 있다. (미구현 5칩 `Baseband`/`eSIM`/`Wi-Fi`/`Audio`/`Sensor Hub`는 여전히 DTB `status = "disabled"` + `BUS_FAULT` 격리 유지.)
+

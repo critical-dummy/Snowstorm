@@ -20,13 +20,15 @@
 ├────────────────────────────────────────────────────────────────────┤
 │  SnowBoard-M1 Virtual SoC (/src/soc/board.ts)                      │
 │  - CpuCore[0..3] (cpu.ts + isa.ts) + ExclusiveMonitor (64B line)   │
-│    * EL0/EL1 banked SP, VBAR_EL1, preemptive IRQ, ERET, 4KB MMU    │
+│    * EL0/EL1/EL2 banked SP, VBAR_EL1/2, IRQ, ERET, 4KB MMU         │
+│    * Generic Timer PPI 26/27/29/30, ID/cache sysregs, ARMv8-A ext  │
 │    * FPU/NEON (V0-V31), LDXR/STXR, LSE LDADD/CAS, DSB/DMB/ISB      │
 │    * 4-core SMP (MPIDR_EL1 Aff0=0..3) & ARM PSCI v1.1 (SMC/HVC)    │
 │  - DTB Builder & Linux ARM64 Image Loader (fdt.ts)                 │
 │    * Big-endian FDT @ 0x01F0_0000, X0=DTB, X1=X2=X3=0              │
-│  - Core Online: PMIC, GIC, Timer, UART0, Display(VSync), Touch,    │
-│    RTC, Watchdog, GPU2D, Battery, UFS Storage                      │
+│  - Core Online: GICv3 (GICD/GICR/ICC), VirtIO-MMIO v2 (blk/con),   │
+│    PMIC, GICv2, Timer, UART0, Display(VSync), Touch, RTC, WDT,     │
+│    GPU2D, Battery, UFS Storage                                     │
 │  - Isolated Fault (DTB disabled): Baseband, eSIM, Wi-Fi, Audio,    │
 │    Sensor Hub                                                      │
 ├────────────────────────────────────────────────────────────────────┤
@@ -43,8 +45,12 @@
 | 주소 범위 | 크기 | 장치 / 용도 | 현재 상태 | 비고 |
 | :--- | :--- | :--- | :--- | :--- |
 | `0x0000_0000 ~ 0x03FF_FFFF` | 64 MiB | **System RAM** | `ONLINE` | BootROM `0x0000_0000`, `VBAR_EL1` `0x0000_1000`, Secondary entry `0x0000_1500`, 문자열 `0x0000_1800`, Kernel `Image` `0x0008_0000`, DTB `0x01F0_0000` (1 MiB), FB `0x0200_0000`, Stack Top `0x03FF_FFF0` |
+| `0x0800_0000 ~ 0x0800_FFFF` | 64 KiB | **GICv3 Distributor (GICD)** | `ONLINE` | `PIDR2=0x30`, `ARE_NS`, 64 SPIs (`INTID 32..95`), `IROUTER` |
+| `0x080A_0000 ~ 0x0811_FFFF` | 512 KiB | **GICv3 Redistributor (GICR)** | `ONLINE` | 4코어 × `0x20000` (`RD_base` + `SGI_base`), `GICR_TYPER` (`Last`), `GICR_WAKER` |
+| `0x0A00_0000 ~ 0x0A00_01FF` | 512 B | **VirtIO-MMIO `virtio-blk`** | `ONLINE` | Modern v2 (`DeviceID=2`), Split Virtqueue DMA, `UfsStorageDevice` 백엔드 공유 |
+| `0x0A00_0200 ~ 0x0A00_03FF` | 512 B | **VirtIO-MMIO `virtio-console`** | `ONLINE` | Modern v2 (`DeviceID=3`), Q0=RX/Q1=TX, `Uart0Device` 백엔드 공유 |
 | `0x1000_0000 ~ 0x1000_07FF` | 2 KiB | **PMIC & Clock** | `ONLINE` | `BOARD_ID=0x534D3101`, `RAIL=1100mV`, Reset magic `0x52535431` |
-| `0x1000_0800 ~ 0x1000_0BFF` | 1 KiB | **GIC** | `ONLINE` | GICv2 스타일 (`GICD_TYPER` 4 CPU 인터페이스로 확장, `GICD_ISENABLER0`, `ISPENDR0`, `GICC_IAR`, `GICC_EOIR`) |
+| `0x1000_0800 ~ 0x1000_0BFF` | 1 KiB | **GIC (레거시)** | `ONLINE` | GICv2 스타일 (`GICD_TYPER` 4 CPU 인터페이스, `GICD_ISENABLER0`, `ISPENDR0`, `GICC_IAR`, `GICC_EOIR`) |
 | `0x1000_0C00 ~ 0x1000_0FFF` | 1 KiB | **System Timer** | `ONLINE` | 64-bit 카운터 + One-shot/Periodic, `ID=0x54494D31`, `CNTFRQ_EL0=62.5MHz` |
 | `0x1000_1000 ~ 0x1000_1FFF` | 4 KiB | **UART0 (PL011)** | `ONLINE` | 256B RX FIFO, TX 콜백, `IMSC` bit4 = RX IRQ |
 | `0x1000_2000 ~ 0x1000_2FFF` | 4 KiB | **Display Controller** | `ONLINE` | `ID=0x44535031`, `WIDTH=144`/`HEIGHT=256`/`STRIDE=576` (**읽기 전용**), `BACK_FB_ADDR`, `CMD=2` 스왑, VSync `IRQ 6` |
@@ -64,6 +70,7 @@
 
 ## 3. 인터럽트(IRQ) 라우팅 구조
 
+### 3.1 레거시 GICv2 (`0x1000_0800`)
 | IRQ ID | 장치 | 트리거 조건 | 클리어 방법 | 우선순위 |
 | :---: | :--- | :--- | :--- | :---: |
 | `1` | **System Timer** | 카운트다운 만료 (`CTRL` bit2=1) | `TIMER.INT_CLEAR = 1` + `GICC_EOIR = 1` | 최고 (낮은 ID 우선) |
@@ -75,31 +82,45 @@
 | `7` | *(예약)* Wi-Fi / Audio / Sensor | 패킷 수신 / PCM 버퍼 / 센서 FIFO | 향후 확장 | 7+ |
 | `1023` | **Spurious IRQ** | 활성 대기 중인 IRQ 없음 | 정상 대기 (`WFI` 복귀) | - |
 
+### 3.2 표준 GICv3 (`0x0800_0000` / `0x080A_0000`)
+| 종류 / INTID | 장치 | DTB 매핑 | 비고 |
+| :---: | :--- | :--- | :--- |
+| `SGI 0..15` | **Cross-core IPI** | 코어별 `ICC_SGI1R_EL1` | SMP 리스케줄/TLB/함수 호출 IPI |
+| `PPI 26` | **CNTHP (Hyp Physical Timer)** | `<1, 10, 0xf04>` | ARM Generic Timer |
+| `PPI 27` | **CNTV (Virtual Timer)** | `<1, 11, 0xf04>` | `CNTV_CTL`/`TVAL`/`CVAL` |
+| `PPI 29` | **CNTPS (Secure Physical Timer)** | `<1, 13, 0xf04>` | ARM Generic Timer |
+| `PPI 30` | **CNTP (NS Physical Timer)** | `<1, 14, 0xf04>` | `CNTP_CTL`/`TVAL`/`CVAL` |
+| `SPI 32..36` | **Timer / UART0 / Touch / UFS / VSync** | `<0, 0..4, ...>` | 레거시 장치 미러 라우팅 |
+| `SPI 48` | **`virtio-blk`** | `<0, 16, ...>` | `0x0A00_0000` 완료 알림 |
+| `SPI 49` | **`virtio-console`** | `<0, 17, ...>` | `0x0A00_0200` RX/TX 알림 |
+
 ---
 
 ## 4. 코드베이스 모듈 구조 (`/src`)
 
-- **`/src/soc/memoryMap.ts`**: 물리 주소 상수, `SMP_CORE_COUNT=4`, `KERNEL_LOAD_ADDR`, `DTB_LOAD_ADDR`, `FDT_MAGIC`, `LINUX_ARM64_IMAGE_MAGIC`, `PSCI_FN`/`PSCI_RET`, 레지스터 오프셋, IRQ ID, `BusFaultCode`.
-- **`/src/soc/isa.ts`**: AArch64 32비트 명령어 인코더(`asm`) 및 디스어셈블러(`disassemble`) — 산술/분기/시스템, 배리어(`DSB`/`DMB`/`ISB`), `CLREX`/`WFE`/`SEV`, `HVC`/`SMC`, `LDXR`/`STXR`/`LDADD`/`CAS`, 스칼라 FP, NEON 벡터.
-- **`/src/soc/cpu.ts`**: 멀티코어 `CpuCore` + 공유 `ExclusiveMonitor`(64B 라인), `V0~V31` 128비트 NEON 레지스터, `FPCR`/`FPSR`, `MPIDR_EL1`/`CNTFRQ_EL0`/`MIDR_EL1`, PSCI 콜백, `WFE`/`SEV`, 4KB MMU, `VBAR_EL1` 예외 트랩.
-- **`/src/soc/fdt.ts`**: Big-endian Flattened Device Tree(DTB) 빌더/파서 및 Linux ARM64 `Image` 헤더 파서/래퍼.
-- **`/src/soc/bus.ts`**: `SystemBus` MMIO 라우터, 정렬/읽기전용/미구현 Fault 판정 및 트레이스 링 버퍼(최대 256건).
+- **`/src/soc/memoryMap.ts`**: 물리 주소 상수(`GICD_BASE`, `GICR_BASE`, `VIRTIO_BLK_BASE`, `VIRTIO_CONSOLE_BASE`), `SMP_CORE_COUNT=4`, `PPI_ID`/`SPI_INTID`, `VIRTIO_*`, `KERNEL_LOAD_ADDR`, `DTB_LOAD_ADDR`, `PSCI_FN`/`PSCI_RET`, 레지스터 오프셋, `BusFaultCode`.
+- **`/src/soc/isa.ts`**: AArch64 32비트 명령어 인코더(`asm`) 및 디스어셈블러(`disassemble`) — `ARCH_SYSREG`(op0=3 포함 15비트 정밀 인코딩), `ADR`/`ADRP`, `CSEL`/`CSINC`/`CSINV`/`CSNEG`, `RBIT`/`REV16`/`REV32`/`REV`/`CLZ`, `SBFM`/`BFM`/`UBFM`/`EXTR`, `LDRH`/`STRH`/`LDRSB`/`LDRSH`/`LDRSW`, `DC ZVA`/`IC IALLU`/`TLBI`, 배리어, `LDXR`/`STXR`/`LDADD`/`CAS`, FP/NEON.
+- **`/src/soc/cpu.ts`**: 멀티코어 `CpuCore` (`el: 0|1|2`, `spEl2`, EL2 sysreg, ID/캐시 sysreg, 코어별 Generic Timer PPI 30/27, `ICC_*` 연동) + 공유 `ExclusiveMonitor`(64B 라인), `V0~V31` 128비트 NEON, PSCI 콜백, 4KB MMU, `VBAR_EL1`/`VBAR_EL2` 예외 트랩.
+- **`/src/soc/gicv3.ts`**: GICv3 Distributor(`0x0800_0000`) + 4코어 Redistributor(`0x080A_0000`) + `ICC_*` 시스템 레지스터(`SGI1R_EL1` 크로스코어 IPI 포함).
+- **`/src/soc/virtio.ts`**: OASIS VirtIO-MMIO v2(Modern) + Split Virtqueue DMA 워커, `VirtioBlkDevice`(`UfsStorageDevice` 백엔드 공유), `VirtioConsoleDevice`(`Uart0Device` 백엔드 공유).
+- **`/src/soc/fdt.ts`**: Big-endian Flattened Device Tree(DTB) 빌더/파서(`arm,gic-v3`, 4 PPI `/timer`, `virtio_mmio@a000000`/`@a000200`, 미구현 5칩 `status = "disabled"`) 및 Linux ARM64 `Image` 헤더 파서/래퍼.
+- **`/src/soc/bus.ts`**: `SystemBus` MMIO 라우터(`gicv3`, `virtio_blk`, `virtio_console` 포함), 정렬/읽기전용/미구현 Fault 판정 및 트레이스 링 버퍼(최대 256건).
 - **`/src/soc/pmic.ts`**: 전원·클럭·하드 리셋·레일 전압·업타임 카운터.
-- **`/src/soc/gic.ts`**: Distributor(`GICD_TYPER` 4코어)/CPU 인터페이스 인터럽트 라우터.
+- **`/src/soc/gic.ts`**: 레거시 GICv2 Distributor(`GICD_TYPER` 4코어)/CPU 인터페이스 인터럽트 라우터.
 - **`/src/soc/timer.ts`**: 64비트 단조 카운터 + 주기/단발 타이머.
-- **`/src/soc/uart.ts`**: PL011 스타일 시리얼 RX/TX FIFO 및 `IRQ 2` 연동.
+- **`/src/soc/uart.ts`**: PL011 스타일 시리얼 RX/TX FIFO 및 `IRQ 2` 연동 + `writeTxByteDirect`/`popRxByteDirect`.
 - **`/src/soc/display.ts`**: 읽기 전용 패널 기하 레지스터(`WIDTH`/`HEIGHT`/`STRIDE`) + RAM 프레임버퍼 스캔아웃 + VSync `IRQ 6`.
 - **`/src/soc/touch.ts`**: 포인터 `(X, Y, STATE)` 래치 및 `IRQ 3` 발생.
-- **`/src/soc/storage.ts`**: 512B 섹터 DMA 컨트롤러 + 영속화 훅(`IRQ 4`).
+- **`/src/soc/storage.ts`**: 512B 섹터 DMA 컨트롤러 + 영속화 훅(`IRQ 4`) + `writeSectorDirect`/`countReadSector`/`flushDirect`.
 - **`/src/soc/indexedDbStorage.ts`**: Web Worker 전용 IndexedDB(`snowboard-m1-ufs`) 비동기 섹터 저장소.
-- **`/src/soc/firmware.ts`**: 미니 어셈블러 기반 BootROM POST (PMIC/RAM/ISA/FPU/NEON/Atomics/DTB/SMP·PSCI/GIC/Timer/Display/Touch/RTC/WDT/GPU2D/Battery/UFS + 미구현 5칩 프로브) 및 Core 1 PSCI 트램폴린(`0x0000_1500`).
-- **`/src/soc/board.ts`**: Worker와 `node:test` 양쪽에서 동일하게 도는 4코어 보드 조립 클래스(`SnowBoardM1`), ARM PSCI v1.1 핸들러, `getDtbSummary()`, `bootLinuxImage()`.
+- **`/src/soc/firmware.ts`**: 미니 어셈블러 기반 BootROM POST (PMIC/RAM/ISA/FPU/NEON/Atomics/DTB/SMP·PSCI/GICv3/VirtIO-MMIO v2/GIC/Timer/Display/Touch/RTC/WDT/GPU2D/Battery/UFS + 미구현 5칩 프로브) 및 Core 1 PSCI 트램폴린(`0x0000_1500`).
+- **`/src/soc/board.ts`**: Worker와 `node:test` 양쪽에서 동일하게 도는 4코어 보드 조립 클래스(`SnowBoardM1`), ARM PSCI v1.1 핸들러, `getDtbSummary()`, `bootLinuxImage(img, { startEl?: 1 | 2 })`.
 - **`/src/soc/worker.ts`**: 메인 UI와 분리된 CPU 실행 루프, `SharedArrayBuffer` 감지, IndexedDB 하이드레이션.
 - **`/src/soc/rtc.ts`**: 호스트 UTC 벽시계(`0x1000_4000`).
 - **`/src/soc/watchdog.ts`**: 하드웨어 감시 타이머(`0x1000_4400`, 만료 시 하드 리셋).
 - **`/src/soc/gpu2d.ts`**: 2D 하드웨어 블리터(`0x1000_4800`: `FILL_RECT`, `ALPHA_FILL_RECT`, `BLIT_COPY`).
 - **`/src/soc/battery.ts`**: 배터리 퓨얼 게이지(`0x1000_4C00`, 미연결 시 `0xFFFFFFFF`).
-- **`/src/soc/board.test.ts`**: 순수 하드웨어/예외/MMU/FPU·NEON/원자적 연산/SMP·PSCI/DTB 회귀 테스트(16/16).
+- **`/src/soc/board.test.ts`**: 순수 하드웨어/예외/MMU/FPU·NEON/원자적 연산/SMP·PSCI/DTB/GICv3/EL2/VirtIO-MMIO v2/확장 ISA 회귀 테스트(20/20).
 - **`/src/hooks/useSnowBoard.ts`**: Worker 생명주기, 명령 전송(`TOUCH_EVENT`, `UART_RX` 등), 스냅샷 관리.
 - **`/src/components/Win10Icons.tsx`**: MIT 라이선스 Microsoft Windows 10 **Fluent UI MDL2** 공식 시스템 아이콘(`@iconify-json/fluent-mdl2`, `2048×2048` 원본 기하)을 `@iconify/react`로 오프라인 렌더링하는 아이콘 모음.
 - **`/src/components/DisplayFramebuffer.tsx`**: 0px 직각 `9:16` 캔버스 렌더링 + 좌표 정규화 포인터 이벤트 전달.
@@ -111,9 +132,10 @@
 ## 5. 모듈 연동·상태 공유 흐름 & UI 규약
 
 - **메모리·화면 공유 흐름**: `CpuCore`가 `GPU2D` 레지스터에 명령을 쓰면 `SystemBus`가 `ramBytes`/`ramView`를 직접 수정 → `DisplayController` `CMD=1/2` 플러시 → Worker가 `SharedArrayBuffer`(또는 `ArrayBuffer` 폴백)에서 복사본 프레임을 `DISPLAY_FRAME` 메시지로 UI 스레드 `DisplayFramebuffer` 캔버스에 전달.
-- **SMP·PSCI 연동 흐름**: BootROM/커널(Core 0)이 `SMC #0` / `HVC #0`으로 `PSCI CPU_ON` 호출 → `SnowBoardM1.handlePsciCall`이 대상 코어(1~3)를 `entryPc`와 `X0=contextId`로 깨움 → 공유 `ExclusiveMonitor`를 통해 `LDXR/STXR`, `LDADD`, `CAS` 일관성 유지 및 `SEV`/`WFE` 동기화.
+- **SMP·PSCI·EL2 연동 흐름**: 리셋 시 `startEl: 2`(선택)로 `EL2`에서 시작해 `HCR_EL2`/`CNTHCTL_EL2` 설정 후 `ERET`으로 `EL1h` 진입 가능. Core 0이 `SMC #0` / `HVC #0`으로 `PSCI CPU_ON` 호출 → 대상 코어(1~3)를 깨우고, 공유 `ExclusiveMonitor` 및 `ICC_SGI1R_EL1` IPI로 동기화.
+- **VirtIO·백엔드 공유 흐름**: `VirtioBlkDevice`는 Split Virtqueue DMA로 디스크 읽기/쓰기/플러시를 `UfsStorageDevice`에 직결해 IndexedDB 영속성을 그대로 공유하고, `VirtioConsoleDevice`는 RX/TX를 `Uart0Device`에 직결한다.
 - **권한·예외 연동 흐름**: `CpuCore`의 `SCTLR_EL1.M=1`이면 모든 `FETCH`/`READ`/`WRITE`가 `TTBR0_EL1`/`TTBR1_EL1` 4KB 페이지 테이블을 거쳐 권한(`AP[2:1]`, `UXN`/`PXN`)을 검사하고, 위반 시 `ESR_EL1`/`FAR_EL1` 래치 후 `VBAR_EL1` 오프셋(`+0x200`/`+0x280`/`+0x400`/`+0x480`)으로 트랩.
-- **인터럽트 연동 흐름**: `Timer`(`IRQ 1`), `UART0`(`IRQ 2`), `Touch`(`IRQ 3`), `UFS`(`IRQ 4`), `Display VSync`(`IRQ 6`) → `GicDevice` → `CpuCore` 선점 트랩 또는 `WFI` 웨이크업.
+- **인터럽트 연동 흐름**: 레거시 `GicDevice`(`IRQ 1..6`)와 표준 `GicV3Device`(PPI `26/27/29/30`, SGI `0..15`, SPI `32..95`)가 병존해 `CpuCore` 선점 트랩 또는 `WFI` 웨이크업을 구동.
 - **UI/아이콘 공통 규약 (보드 컨트롤러 및 향후 Snowstrom OS 공통)**:
   - 아이콘: `@iconify-json/fluent-mdl2` 기반 Microsoft Windows 10 MDL2 시스템 아이콘(`@iconify/react` 로컬 번들링, 외부 CDN 호출 없음) 사용.
   - 타이포그래피: 모노스페이스 폰트 전면 제거(`Plus Jakarta Sans` + `tabular-nums` 통일), 불필요한 대문자(ALL-CAPS) 강조 배제.

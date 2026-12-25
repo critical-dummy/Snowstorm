@@ -99,6 +99,24 @@ export class UfsStorageDevice {
     return this.diskBytes.slice(offset, offset + STORAGE_SECTOR_SIZE);
   }
 
+  public writeSectorDirect(lba: number, data: Uint8Array): boolean {
+    if (lba < 0 || lba >= STORAGE_SECTOR_COUNT) return false;
+    if (data.byteLength !== STORAGE_SECTOR_SIZE) return false;
+    const copy = data.slice();
+    this.diskBytes.set(copy, lba * STORAGE_SECTOR_SIZE);
+    this.writeSectors += 1;
+    this.onSectorWrite?.(lba, copy);
+    return true;
+  }
+
+  public countReadSector(): void {
+    this.readSectors += 1;
+  }
+
+  public flushDirect(): void {
+    this.onFlush?.();
+  }
+
   /** Resets controller registers while preserving non-volatile sector contents. */
   public reset(): void {
     this.ctrl = CTRL_ENABLE | CTRL_IRQ_ENABLE;
