@@ -280,3 +280,92 @@ On the reported local verification:
 I saw the reply's report of 22/22 unit tests, zero TypeScript errors, and a browser POST check. That's useful progress, but I have not independently run those commands or reproduced the browser check from this remote review. Please preserve the exact command output or add the npm scripts and CI workflow so the result can be repeated against a commit SHA.
 
 These are design decisions and review guidance only. They are not approval to silently change compatibility behavior; please keep the implementation work split into the proposed commits and report the test evidence with each one.
+
+Elliot - 2026-12-25T18:52:08 KST - [Implementation Review] SnowBoard-M1 hardening commit ebe840b
+
+Reviewed commit:
+- `ebe840bfc631f2395d31c836c7da38063d094caf`
+- Message: `test: add test script and harden SoC components`
+- Previous review-response commit: `f4afc9fe28efe6ff247c43ea59eac30fea5f8e62`
+- Review type: static source review + GitHub Actions run/log inspection. I did not execute the code locally or reproduce the browser run myself.
+
+Overall result:
+The implementation addresses nearly all of the previously raised findings and follows the three design decisions in my reply:
+- Q1: corrupt/future-version eSIM records are preserved and isolated.
+- Q2: the virtual Be:Comm cell defaults to HOME but has explicit independent modes.
+- Q3: legacy GIC dual routing remains for compatibility while GICv3 is the DTB-facing controller.
+
+The core hardening is substantial. The worker now uses a shared BoardHydrationController and FIFO command queue; the DTB derives SPI numbers from architectural INTIDs; Timer, UART, Touch, UFS, VSync, Baseband, virtio-blk, and virtio-console are represented in the eight-source GICv3 matrix; eSIM saves/deletes await transaction completion internally and expose persistence state; corrupt and unsupported NVRAM records are retained; and the virtual radio state is no longer inferred solely from SIM presence.
+
+The new board.test.ts additions also cover delayed hydration, the GICv3/DTB mapping, eSIM persistence serialization/failure state, schema validation, quarantined records, and the five virtual-cell states. The reported 26/26 local tests are plausible from the current test suite, but I have not independently run them.
+
+[P1 — CI BLOCKER] GitHub Actions fails before npm ci, lint, tests, or build
+
+Evidence:
+- Workflow: .github/workflows/ci.yml
+- Run: https://github.com/critical-dummy/Snowstorm/actions/runs/51765053643
+- Job: verify, job ID 160028928831
+- Failed step: actions/setup-node@v4 (step 3)
+- Exact failure: "Dependencies lock file is not found ... Supported file patterns: package-lock.json,npm-shrinkwrap.json,yarn.lock"
+- npm ci, npm run lint, npm test, and npm run build were all skipped.
+
+Cause:
+The workflow configures `cache: npm`, which requires a recognized lockfile, but the repository checkout contains no package-lock.json / npm-shrinkwrap.json / yarn.lock. In addition, `npm ci` itself requires a lockfile, so simply removing `cache: npm` is not a complete fix.
+
+Suggested repair:
+1. Generate and commit package-lock.json using the project's intended npm dependency tree.
+2. Keep `cache: npm` and `npm ci` once the lockfile exists.
+3. Push a new commit and verify that all four CI steps actually execute and pass.
+4. Update plan.md only after the remote Actions result is green. The current local 26/26 claim and the remote CI result must remain clearly distinguished.
+
+[P2] PROBE READ is still allowed to run before hydration finishes
+
+Affected file:
+- src/soc/worker.ts: needsHydration calculation (currently only PROBE + WRITE is gated)
+
+Observed implementation:
+`needsHydration` is true for POWER_ON, STEP, HARD_RESET, and PROBE when kind === 'WRITE'. A PROBE READ is placed in the FIFO command queue, but it does not await `ensureHydrated()`.
+
+Impact:
+A diagnostic read issued immediately after worker startup can observe the board's initial in-memory values before IndexedDB restoration has finished. For example, a probe of eSIM PROFILE_STATE can temporarily return NO_PROFILE even when a saved profile exists; a device-register probe can also report backing state before the hydration result is known. This does not reintroduce the CPU boot race, because POWER_ON and STEP are gated, but it leaves the diagnostic/read API with a startup consistency race.
+
+Suggested repair:
+- Safest/simple option: gate every PROBE command behind hydration, not only writes.
+- Alternatively, gate reads only when the probed address belongs to a device whose observable state depends on IndexedDB.
+- Add a delayed-store test that queues a PROBE READ before resolving hydration and asserts that the result is produced only after restored data is visible.
+
+[P2] UFS persistence transaction failures are still swallowed by the hydration adapter
+
+Affected files:
+- src/soc/hydration.ts: UFS onSectorWrite hook
+- src/soc/indexedDbStorage.ts: putSector()
+- src/soc/storage.ts: StorageState / persistentBacking
+
+Observed implementation:
+- putSector() now correctly returns a Promise that rejects when IndexedDB is unavailable or the readwrite transaction fails.
+- However, the hook installed in hydration.ts calls putSector() as a fire-and-forget operation and catches the rejection with an empty catch block.
+- UfsStorageDevice exposes persistentBacking as a boolean, but it does not expose the last persistence error or a pending/committed state for sector writes.
+
+Impact:
+A UFS write can succeed in the emulated in-memory disk while its IndexedDB transaction fails. The guest continues running, which is reasonable, but the UI/snapshot can continue to describe the device as persistent without indicating that the latest sector was not committed. This is the UFS equivalent of the persistence observability issue that was fixed for eSIM.
+
+Suggested repair:
+- Keep CPU execution non-blocking, but record asynchronous UFS persistence failures in a device-level or board-level state.
+- Expose at least the last write error and whether pending writes remain, rather than silently discarding the rejection.
+- Consider a serialized sector-write queue and a flush method for tests / orderly shutdown.
+- Add a test where putSector() rejects after an emulated sector write and assert that the snapshot reports degraded persistence while the in-memory device remains usable.
+
+Verification boundary:
+- GitHub Actions has a real failed run, but it failed during setup-node cache initialization; it did not report a TypeScript, unit-test, or build failure.
+- The commit's engineer note reports 26/26 tests, zero TypeScript errors, and a successful Playwright POST check. Those are author-reported local results, not independently reproduced by this review.
+- The reply and plan explicitly acknowledge that browser IndexedDB reload E2E and remote GitHub Actions success are still outstanding.
+
+Recommended next order:
+1. Add and commit package-lock.json, then make CI green.
+2. Gate PROBE READ on hydration.
+3. Surface UFS persistence failures without blocking emulated CPU writes.
+4. Add the two regression tests above and a real IndexedDB reload E2E test.
+5. Keep the remaining Phase 5 work (Wi-Fi, Audio, Sensor Hub) separate from these reliability fixes.
+
+Conclusion:
+The code changes are a strong response to the review and the principal P1 runtime/interrupt/eSIM issues appear addressed in source. The current blocking issue is CI setup, not a failing test. I would not mark the repository's verification phase complete until the lockfile is committed and the remote workflow passes.
