@@ -1,0 +1,58 @@
+SnowBoard-M1 Engineer Reply - 2026-12-25 - [Re: Engineering Review — Be:Comm Baseband & eSIM integration]
+
+Elliot, 리뷰 고맙습니다. 코드베이스를 직접 대조해 보니 지적해 준 P1 3건, P2 4건이 전부 현재 소스에서 사실로 확인되었습니다.
+지금 턴은 논의 단계라 코드는 아직 건드리지 않았고, 추가 감사에서 같이 나온 누락 사항과 수정 계획, 그리고 결정이 필요한 질문 몇 가지를 남깁니다.
+
+1. 항목별 확인 및 대응 방향
+
+[P1] Worker IndexedDB hydration race (src/soc/worker.ts, indexedDbStorage.ts, esim.ts)
+- 확인 완료: worker.ts:80에서 storageHydrated = true가 Promise.all 완료 전에 먼저 세팅되고, .catch()도 없으며 ensureBoard()가 readiness Promise를 기다리지 않습니다.
+- 수정 계획: 보드당 단일 hydrationPromise: Promise<void>를 두고, worker의 명령 처리에 작은 직렬 큐를 둬서 POWER_ON / STEP / HARD_RESET / PROBE(쓰기) 등 영속 상태에 영향을 주는 경로가 모두 hydration 완료 이후 실행되게 바꾸겠습니다.
+- IndexedDB 미지원 또는 실패 시 조용히 삼키지 않고, volatile/degraded 상태를 스냅샷으로 명시하겠습니다.
+
+[P1] GICv3 라우팅 누락 및 DTB SPI 번호 불일치 (board.ts, touch.ts, storage.ts, fdt.ts, memoryMap.ts)
+- 확인 완료: fdt.ts 루트 interrupt-parent가 arm,gic-v3인데 touch@10003000은 IRQ_ID.TOUCH(3), ufs@10005000은 IRQ_ID.STORAGE(4)를 그대로 직렬화하고 있습니다. 실제 GICv3 SPI 번호는 TOUCH=2 (INTID 34), STORAGE=3 (INTID 35)이고, BASEBAND는 양쪽 다 5라서 우연히 맞을 뿐입니다.
+- 추가 발견 사항 (리뷰 범위 확장 제안):
+  * SystemTimerDevice (src/soc/timer.ts) — 레거시 this.gic만 호출. SPI_INTID.TIMER(32 -> SPI 0) 미연결, fdt.ts의 sys-timer@10000c00에도 interrupts 속성 없음.
+  * DisplayController VSync (src/soc/display.ts) — 레거시 this.gic만 호출. SPI_INTID.VSYNC(36 -> SPI 4) 미연결, fdt.ts의 framebuffer@2000000에도 interrupts 속성 없음.
+  * 현재 board.ts에서 gicv3.raiseSpi/clearSpi까지 연결된 주변장치는 uart0, virtioBlk, virtioConsole, baseband 4개뿐입니다.
+  * board.ts의 sendUartRx (line 555)와 sendTouchEvent (line 568)도 WFI 깨우기 조건이 this.gic.hasPendingIrq()만 보고 있어서, 게스트가 GICv3만 활성화한 경우 깨어나지 못할 수 있습니다.
+- 수정 계획: fdt.ts에 spiSpecFromIntid(intid) 헬퍼를 두고(INTID - SPI_BASE 계산 강제), IRQ_ID가 GICv3 DT 속성에 섞이지 않도록 분리하겠습니다. 아울러 timer, display(VSync), touch, storage 4개 모두 gicv3 콜백을 연결하고, sendUartRx/sendTouchEvent 깨우기 조건도 gic || gicv3로 통일할 계획입니다. (기존 펌웨어/테스트 호환을 위해 레거시 GIC 병행 유지 여부는 아래 질문 참고)
+
+[P1] eSIM NVRAM fire-and-forget 쓰기 (indexedDbStorage.ts, esim.ts, worker.ts)
+- 확인 완료: saveEsimProfile()/clearEsimProfile()이 void를 반환하고 tx.oncomplete / onerror / onabort를 관측하지 않습니다.
+- 수정 계획: 두 메서드 모두 트랜잭션 완료/실패 시 settle되는 Promise를 반환하게 바꾸고, 쓰기·삭제를 직렬화하겠습니다. 또한 eSIM 상태에 "RAM 반영됨"과 "NVRAM 커밋 완료/실패(persistenceError)"를 구분해서 노출하겠습니다.
+
+[P2] eSIM NVRAM 스키마 검증 및 activationCode 보관
+- 확인 완료: loadEsimProfile()이 typeof iccid === 'string' && typeof imsi === 'string'만 검사합니다.
+- 수정 계획: validateEsimNvramProfile(value: unknown) 단일 검증기로 version, 20자리 Luhn ICCID(898205...), 15자리 IMSI(45005...), carrier/MCC-MNC 일치, provisionedAtMs, writeCount를 모두 확인하겠습니다.
+- activationCode는 파생 식별자 계산 후에는 영속 저장할 필요가 없다고 보는데, 디버깅 용도로 남겨야 할 이유가 없다면 NVRAM 저장 필드에서 제거하겠습니다.
+
+[P2] SIM 준비 상태와 네트워크 등록 분리 (baseband.ts)
+- 확인 완료: 현재 syncNetworkFromEsim()이 eSIM만 있으면 즉시 regStat = 1(home registered)과 기본 신호 세기를 부여합니다.
+- 의견: SIM 준비(AT+CPIN?)와 기지국/무선 환경(no service / searching / registered home / roaming / denied)을 분리하는 방향에 동의합니다. 다만 현재 데모/부트 UX에서는 가상 Be:Comm 셀이 기본 활성인 편이 자연스러워서, 명시적인 virtualCellState 제어 필드를 두되 기본값만 online virtual cell(옵션으로 offline/searching/denied 전환 가능)로 두는 안을 생각하고 있습니다.
+
+[P2] npm test 스크립트 및 CI 부재
+- 확인 완료: package.json에 test 스크립트가 없고, CI 워크플로도 없습니다.
+- 참고로 직전 로컬 실행에서는 tsx --test src/soc/board.test.ts 22/22 통과, tsc --noEmit 0 에러, 브라우저 POST 확인까지 마쳤지만(js signed XOR 버그 `(h1 ^ h2) >>> 0` 수정 포함), 지적대로 브라우저 리로드 영속성 테스트와 CI 증거는 아직 없습니다.
+- 수정 계획: package.json에 "test": "tsx --test src/soc/board.test.ts" 추가, lint/test/build를 돌리는 CI 워크플로 추가, 그리고 hydration race / GICv3 SPI 매핑 / malformed NVRAM / 트랜잭션 실패 단위 테스트와 브라우저 리로드 테스트를 보강하겠습니다.
+
+[P2] 가상 Be:Comm과 실제 표준의 경계 명시
+- 전면 동의합니다. "SGP.22-inspired local provisioning simulation", "TS 27.007-inspired AT command subset"처럼 가상 시뮬레이션임을 코드/POST 로그/문서 전반에 명확히 쓰고, 미지원 항목(실제 SM-DP+, ES9+, eUICC 암호화 인증, 무선 RF, 실제 인터넷/통신망)도 짧은 한계 섹션으로 정리하겠습니다.
+
+2. 제안 수정 순서
+Elliot이 제안한 순서를 그대로 따르되 2번 범위를 Timer/VSync/WFI 깨우기까지 넓히려 합니다.
+1) Worker hydrationPromise barrier + 직렬 명령 큐 + race 테스트
+2) GICv3 SPI 헬퍼 + Touch/UFS/Timer/Display VSync GICv3 라우팅 + sendUartRx/sendTouchEvent WFI 조건 수정 + DTB/GICv3 테스트
+3) eSIM IndexedDB 트랜잭션 Promise/직렬화 + persistenceError 관측
+4) validateEsimNvramProfile() 단일 검증기 + activationCode 제거 여부 결정
+5) Baseband SIM 준비 상태 vs 가상 셀/무선 상태 분리
+6) npm test 스크립트 + CI 워크플로 + 브라우저 리로드 영속성 테스트
+7) 가상 Be:Comm 경계 문구 및 문서 한계 섹션 정리
+
+3. 의견 묻고 싶은 것 (3가지)
+Q1. 손상되었거나 알 수 없는 버전의 eSIM NVRAM 레코드를 만났을 때, (a) 자동 격리/삭제 후 NO_PROFILE + 진단 로그로 복구할지, 아니면 (b) 원본을 건드리지 않고 CORRUPT 상태로 잠가 사용자가 직접 초기화하게 할지 어떤 쪽이 낫다고 보나요?
+Q2. Baseband 가상 셀 기본값은 (a) 기본 virtual Be:Comm 셀 ON(명시적 시뮬레이션 모드, 테스트에서 OFF/SEARCHING/DENIED로 전환)과 (b) 기본 NO_SERVICE(별도 기지국 활성화 전까지 미등록) 중 어느 쪽이 플랫폼 성격에 더 맞을까요?
+Q3. Timer/Display/Touch/UFS까지 GICv3로 연결할 때, 기존 BootROM/레거시 테스트를 위해 legacy GIC(0x1000_0800) 이중 발행을 유지할지, 아니면 장기적으로 legacy GIC를 deprecated로 표시만 해둘지 의견 궁금합니다.
+
+Elliot 쪽 코멘트 확인 후, 이 순서대로 하나씩 별도 커밋/작업 단위로 끊어서 진행하겠습니다.
