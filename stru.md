@@ -49,18 +49,18 @@
 | `0x0A00_0000 ~ 0x0A00_01FF` | 512 B | **VirtIO-MMIO `virtio-blk`** | `ONLINE` | Modern v2 (`DeviceID=2`), Split Virtqueue DMA, `UfsStorageDevice` 백엔드 공유 |
 | `0x0A00_0200 ~ 0x0A00_03FF` | 512 B | **VirtIO-MMIO `virtio-console`** | `ONLINE` | Modern v2 (`DeviceID=3`), Q0=RX/Q1=TX, `Uart0Device` 백엔드 공유 |
 | `0x1000_0000 ~ 0x1000_07FF` | 2 KiB | **PMIC & Clock** | `ONLINE` | `BOARD_ID=0x534D3101`, `RAIL=1100mV`, Reset magic `0x52535431` |
-| `0x1000_0800 ~ 0x1000_0BFF` | 1 KiB | **GIC (레거시)** | `ONLINE` | GICv2 스타일 (`GICD_TYPER` 4 CPU 인터페이스, `GICD_ISENABLER0`, `ISPENDR0`, `GICC_IAR`, `GICC_EOIR`) |
-| `0x1000_0C00 ~ 0x1000_0FFF` | 1 KiB | **System Timer** | `ONLINE` | 64-bit 카운터 + One-shot/Periodic, `ID=0x54494D31`, `CNTFRQ_EL0=62.5MHz` |
-| `0x1000_1000 ~ 0x1000_1FFF` | 4 KiB | **UART0 (PL011)** | `ONLINE` | 256B RX FIFO, TX 콜백, `IMSC` bit4 = RX IRQ |
-| `0x1000_2000 ~ 0x1000_2FFF` | 4 KiB | **Display Controller** | `ONLINE` | `ID=0x44535031`, `WIDTH=144`/`HEIGHT=256`/`STRIDE=576` (**읽기 전용**), `BACK_FB_ADDR`, `CMD=2` 스왑, VSync `IRQ 6` |
-| `0x1000_3000 ~ 0x1000_3FFF` | 4 KiB | **Touchscreen** | `ONLINE` | `ID=0x54434831`, `(X, Y, STATE: 0=UP/1=DOWN/2=MOVE)` |
+| `0x1000_0800 ~ 0x1000_0BFF` | 1 KiB | **GIC (레거시)** | `ONLINE (Legacy)` | `snowboard,gic-v2-legacy` 이중 발행 호환 계층 · DTB 기준 권위 컨트롤러는 **GICv3** |
+| `0x1000_0C00 ~ 0x1000_0FFF` | 1 KiB | **System Timer** | `ONLINE` | 64-bit 카운터 + One-shot/Periodic, `ID=0x54494D31`, `CNTFRQ_EL0=62.5MHz`, `SPI 0(INTID 32)` |
+| `0x1000_1000 ~ 0x1000_1FFF` | 4 KiB | **UART0 (PL011)** | `ONLINE` | 256B RX FIFO, TX 콜백, `IMSC` bit4 = RX IRQ, `SPI 1(INTID 33)` |
+| `0x1000_2000 ~ 0x1000_2FFF` | 4 KiB | **Display Controller** | `ONLINE` | `ID=0x44535031`, `WIDTH=144`/`HEIGHT=256`/`STRIDE=576` (**읽기 전용**), `BACK_FB_ADDR`, `CMD=2` 스왑, VSync `SPI 4(INTID 36)` / `IRQ 6` |
+| `0x1000_3000 ~ 0x1000_3FFF` | 4 KiB | **Touchscreen** | `ONLINE` | `ID=0x54434831`, `(X, Y, STATE: 0=UP/1=DOWN/2=MOVE)`, `SPI 2(INTID 34)` / `IRQ 3` |
 | `0x1000_4000 ~ 0x1000_43FF` | 1 KiB | **RTC** | `ONLINE` | `ID=0x52544331`, 호스트 UTC Unix epoch / 날짜 / 시간 (읽기 전용) |
 | `0x1000_4400 ~ 0x1000_47FF` | 1 KiB | **Watchdog (WDT)** | `ONLINE` | `ID=0x57445431`, 만료 시 하드 리셋 (`KICK=0x57445431`) |
 | `0x1000_4800 ~ 0x1000_4BFF` | 1 KiB | **GPU2D Blitter** | `ONLINE` | `ID=0x47324431`, `FILL_RECT`, `BLIT_COPY`, `ALPHA_FILL_RECT` |
 | `0x1000_4C00 ~ 0x1000_4FFF` | 1 KiB | **Battery Fuel Gauge** | `ONLINE` | `ID=0x42415431`, 호스트 텔레메트리 또는 정직한 `0xFFFFFFFF` 미제공 표시 |
-| `0x1000_5000 ~ 0x1000_5FFF` | 4 KiB | **UFS Block Storage** | `ONLINE` | `ID=0x55465331`, 512B × 2048 섹터(1 MiB) DMA + IndexedDB |
-| `0x1000_6000 ~ 0x1000_6FFF` | 4 KiB | **Be:Comm Baseband** | `ONLINE` | `ID=0x42434D31`, 3GPP TS 27.007 AT 파서, eSIM 의존성, `SPI 5(INTID 37)` / `IRQ 5` |
-| `0x1000_7000 ~ 0x1000_7FFF` | 4 KiB | **eSIM / NVRAM** | `ONLINE` | `ID=0x4553494D`, 초기 `NO_PROFILE`, LPA/SM-DP+ 프로비저닝(`898205`/`45005`), IndexedDB v2 `nvram` |
+| `0x1000_5000 ~ 0x1000_5FFF` | 4 KiB | **UFS Block Storage** | `ONLINE` | `ID=0x55465331`, 512B × 2048 섹터(1 MiB) DMA + IndexedDB, `SPI 3(INTID 35)` / `IRQ 4` |
+| `0x1000_6000 ~ 0x1000_6FFF` | 4 KiB | **Be:Comm Baseband (가상)** | `ONLINE` | `ID=0x42434D31`, `becomm,baseband-virtual-v1`, TS 27.007-inspired AT 서브셋, `VirtualCellMode` 분리, `SPI 5(INTID 37)` / `IRQ 5` |
+| `0x1000_7000 ~ 0x1000_7FFF` | 4 KiB | **eSIM / NVRAM (가상)** | `ONLINE` | `ID=0x4553494D`, `becomm,esim-virtual-v1`, SGP.22-inspired 로컬 시뮬레이션, `CORRUPT`/`UNSUPPORTED_VERSION` 격리 보존, IndexedDB v2 `nvram` |
 | `0x1000_8000 ~ 0x1000_8FFF` | 4 KiB | **Wi-Fi / WLAN** | `NOT_IMPLEMENTED` | DTB `disabled` · `DEV_NOT_IMPLEMENTED` (`BUS_FAULT` / `0xFFFFFFFF`) |
 | `0x1000_9000 ~ 0x1000_9FFF` | 4 KiB | **Audio Controller** | `NOT_IMPLEMENTED` | DTB `disabled` · `DEV_NOT_IMPLEMENTED` (`BUS_FAULT` / `0xFFFFFFFF`) |
 | `0x1000_A000 ~ 0x1000_AFFF` | 4 KiB | **Sensor Hub** | `NOT_IMPLEMENTED` | DTB `disabled` · `DEV_NOT_IMPLEMENTED` (`BUS_FAULT` / `0xFFFFFFFF`) |
@@ -89,9 +89,14 @@
 | `PPI 27` | **CNTV (Virtual Timer)** | `<1, 11, 0xf04>` | `CNTV_CTL`/`TVAL`/`CVAL` |
 | `PPI 29` | **CNTPS (Secure Physical Timer)** | `<1, 13, 0xf04>` | ARM Generic Timer |
 | `PPI 30` | **CNTP (NS Physical Timer)** | `<1, 14, 0xf04>` | `CNTP_CTL`/`TVAL`/`CVAL` |
-| `SPI 32..37` | **Timer / UART0 / Touch / UFS / VSync / Baseband** | `<0, 0..5, ...>` | 레거시 장치 미러 라우팅 (Baseband=`SPI 5 / INTID 37`) |
-| `SPI 48` | **`virtio-blk`** | `<0, 16, ...>` | `0x0A00_0000` 완료 알림 |
-| `SPI 49` | **`virtio-console`** | `<0, 17, ...>` | `0x0A00_0200` RX/TX 알림 |
+| `SPI 32` | **System Timer (`sys-timer@10000c00`)** | `<0, 0, 4>` | `spiNumberFromIntid(SPI_INTID.TIMER)` · 레거시 `IRQ 1` 이중 발행 |
+| `SPI 33` | **UART0 (`pl011@10001000`)** | `<0, 1, 4>` | `WFI` 깨우기(`gic \|\| gicv3`) · 레거시 `IRQ 2` 이중 발행 |
+| `SPI 34` | **Touchscreen (`touch@10003000`)** | `<0, 2, 4>` | `WFI` 깨우기(`gic \|\| gicv3`) · 레거시 `IRQ 3` 이중 발행 |
+| `SPI 35` | **UFS Storage (`ufs@10005000`)** | `<0, 3, 4>` | `DMA 완료` · 레거시 `IRQ 4` 이중 발행 |
+| `SPI 36` | **Display VSync (`framebuffer@2000000`)** | `<0, 4, 4>` | `VSync 카운트다운` · 레거시 `IRQ 6` 이중 발행 |
+| `SPI 37` | **Baseband (`baseband@10006000`)** | `<0, 5, 4>` | AT/SMS/망상태 · 레거시 `IRQ 5` 이중 발행 |
+| `SPI 48` | **`virtio-blk` (`virtio_mmio@a000000`)** | `<0, 16, 1>` | `0x0A00_0000` 완료 알림 |
+| `SPI 49` | **`virtio-console` (`virtio_mmio@a000200`)** | `<0, 17, 1>` | `0x0A00_0200` RX/TX 알림 |
 
 ---
 
@@ -111,17 +116,19 @@
 - **`/src/soc/display.ts`**: 읽기 전용 패널 기하 레지스터(`WIDTH`/`HEIGHT`/`STRIDE`) + RAM 프레임버퍼 스캔아웃 + VSync `IRQ 6`.
 - **`/src/soc/touch.ts`**: 포인터 `(X, Y, STATE)` 래치 및 `IRQ 3` 발생.
 - **`/src/soc/storage.ts`**: 512B 섹터 DMA 컨트롤러 + 영속화 훅(`IRQ 4`) + `writeSectorDirect`/`countReadSector`/`flushDirect`.
-- **`/src/soc/baseband.ts`**: Be:Comm 3GPP TS 27.007 Baseband 모뎀(`0x1000_6000`, `AT`/`CPIN?`/`CIMI`/`CCID`/`COPS?`/`CREG?`/`CSQ`/`CMGL`/`CMGR`/`CMGD`, SMS/망상태 IRQ).
-- **`/src/soc/esim.ts`**: Be:Comm eSIM Secure Element(`0x1000_7000`, 출하 시 `NO_PROFILE`, LPA/SM-DP+ 활성화 코드 검증, Luhn `ICCID`/`IMSI` 생성, NVRAM 훅).
-- **`/src/soc/indexedDbStorage.ts`**: Web Worker 전용 IndexedDB(`snowboard-m1-ufs` v2) — UFS `sectors` + eSIM `nvram` 비동기 영속 저장소.
-- **`/src/soc/firmware.ts`**: 미니 어셈블러 기반 BootROM POST (GICv3/VirtIO-MMIO v2/eSIM `NO_PROFILE`/Baseband 실시간 `AT+CPIN?` + 미구현 3칩 `Wi-Fi`/`Audio`/`Sensor Hub` 프로브) 및 Core 1 PSCI 트램폴린(`0x0000_1500`).
-- **`/src/soc/board.ts`**: Worker와 `node:test` 양쪽에서 동일하게 도는 4코어 보드 조립 클래스(`SnowBoardM1`), ARM PSCI v1.1 핸들러, `getDtbSummary()`, `bootLinuxImage(img, { startEl?: 1 | 2 })`.
-- **`/src/soc/worker.ts`**: 메인 UI와 분리된 CPU 실행 루프, `SharedArrayBuffer` 감지, IndexedDB UFS/eSIM NVRAM 하이드레이션.
+- **`/src/soc/baseband.ts`**: Be:Comm 가상 Baseband 모뎀(`0x1000_6000`, TS 27.007-inspired AT 서브셋, `VirtualCellMode` 분리: `NO_SERVICE`/`SEARCHING`/`HOME`/`ROAMING`/`DENIED`, `simulatedNetwork: true`, `CORRUPT`/`UNSUPPORTED_VERSION` 오류 구분).
+- **`/src/soc/esim.ts`**: Be:Comm 가상 eSIM Secure Element(`0x1000_7000`, SGP.22-inspired 로컬 시뮬레이션, `validateEsimNvramProfile()`, `activationCode` 미저장, 직렬화 영속 큐 + `persistenceState`/`persistenceError`, 손상/미지원 버전 원본 격리 보존).
+- **`/src/soc/indexedDbStorage.ts`**: Web Worker 전용 IndexedDB(`snowboard-m1-ufs` v2) — `tx.oncomplete`/`onerror`/`onabort` 기반 트랜잭션 Promise, UFS `sectors` + eSIM `nvram` 직렬 저장/로드(`EsimLoadResult`).
+- **`/src/soc/hydration.ts`**: `BoardHydrationController` — 단일 `hydrationPromise` 중복 방지, FIFO 명령 큐, `idle`/`hydrating`/`persistent`/`volatile`/`degraded` 명시 상태 보고.
+- **`/src/soc/firmware.ts`**: 미니 어셈블러 기반 BootROM POST (GICv3/VirtIO-MMIO v2/가상 eSIM `NO_PROFILE`/격리 경고/Baseband 실시간 `AT+CPIN?` + 미구현 3칩 `Wi-Fi`/`Audio`/`Sensor Hub` 프로브) 및 Core 1 PSCI 트램폴린(`0x0000_1500`).
+- **`/src/soc/board.ts`**: Worker와 `node:test` 양쪽에서 동일하게 도는 4코어 보드 조립 클래스(`SnowBoardM1`), ARM PSCI v1.1 핸들러, 전 주변장치 GICv3/레거시 GIC 이중 발행 연결, `gic || gicv3` WFI 깨우기.
+- **`/src/soc/worker.ts`**: 메인 UI와 분리된 CPU 실행 루프, `SharedArrayBuffer` 감지, `BoardHydrationController` readiness barrier & FIFO 명령 큐.
 - **`/src/soc/rtc.ts`**: 호스트 UTC 벽시계(`0x1000_4000`).
 - **`/src/soc/watchdog.ts`**: 하드웨어 감시 타이머(`0x1000_4400`, 만료 시 하드 리셋).
 - **`/src/soc/gpu2d.ts`**: 2D 하드웨어 블리터(`0x1000_4800`: `FILL_RECT`, `ALPHA_FILL_RECT`, `BLIT_COPY`).
 - **`/src/soc/battery.ts`**: 배터리 퓨얼 게이지(`0x1000_4C00`, 미연결 시 `0xFFFFFFFF`).
-- **`/src/soc/board.test.ts`**: 순수 하드웨어/예외/MMU/FPU·NEON/원자적 연산/SMP·PSCI/DTB/GICv3/EL2/VirtIO-MMIO v2/확장 ISA/eSIM/Baseband 회귀 테스트(22/22).
+- **`/src/soc/board.test.ts`**: 순수 하드웨어/예외/MMU/FPU·NEON/원자적 연산/SMP·PSCI/DTB/GICv3 8-SPI 매트릭스/EL2/VirtIO-MMIO v2/확장 ISA/하이드레이션 큐/eSIM 직렬 영속성·격리/Baseband 셀 분리 회귀 테스트(**26/26**).
+- **`/.github/workflows/ci.yml`**: Node 22 CI 워크플로(`npm ci`, `npm run lint`, `npm test`, `npm run build`).
 - **`/src/hooks/useSnowBoard.ts`**: Worker 생명주기, 명령 전송(`TOUCH_EVENT`, `UART_RX` 등), 스냅샷 관리.
 - **`/src/components/Win10Icons.tsx`**: MIT 라이선스 Microsoft Windows 10 **Fluent UI MDL2** 공식 시스템 아이콘(`@iconify-json/fluent-mdl2`, `2048×2048` 원본 기하)을 `@iconify/react`로 오프라인 렌더링하는 아이콘 모음.
 - **`/src/components/DisplayFramebuffer.tsx`**: 0px 직각 `9:16` 캔버스 렌더링 + 좌표 정규화 포인터 이벤트 전달.

@@ -95,6 +95,16 @@
 
 ---
 
+## Phase 4b — 리뷰 반영 하드닝 (Hydration · GICv3 매트릭스 · NVRAM 트랜잭션 · 셀 분리 · CI) (완료 ✅)
+- [x] **Worker Hydration Barrier & FIFO 큐 (`hydration.ts`, `worker.ts`)**: 중복 로드 방지, `POWER_ON`/`STEP`/`HARD_RESET`/`PROBE` 대기, `volatile`/`degraded` 명시 노출.
+- [x] **GICv3 권위 라우팅 & DTB `spiSpecFromIntid()`**: `Timer`/`UART0`/`Touch`/`UFS`/`Display VSync`/`Baseband`/`virtio-blk`/`virtio-console` 8개 SPI 매트릭스 일치 검증 + 레거시 GIC 이중 발행 + `gic || gicv3` WFI 깨우기.
+- [x] **eSIM NVRAM 트랜잭션·검증·격리 보존**: `tx.oncomplete`/`onerror`/`onabort` Promise, 직렬 큐, `persistenceState`/`persistenceError`, `activationCode` 미저장, `CORRUPT`/`UNSUPPORTED_VERSION` 원본 보존 격리.
+- [x] **Baseband `VirtualCellMode` 분리**: `NO_SERVICE`/`SEARCHING`/`HOME`/`ROAMING`/`DENIED` 독립 제어, `simulatedNetwork: true`, 표준 경계 문구 정리.
+- [x] **`npm test` 스크립트 & `.github/workflows/ci.yml`**: 단위 테스트 **26/26 통과**, `tsc --noEmit` 0 에러, `playwright-cli` 콘솔 에러 0건 확인.
+- [ ] *(남은 검증 과제)* 실제 브라우저 IndexedDB 리로드 영속성 자동화 테스트 및 원격 GitHub Actions CI 실실행 확인.
+
+---
+
 ## Phase 5 — Wi-Fi (`0x1000_8000`), Audio (`0x1000_9000`), Sensor Hub (`0x1000_A000`)
 - **Wi-Fi**: 전원/펌웨어 로드 상태 머신(펌웨어 미로드 시 실제 타임아웃 반환) + 스캔/연결 레지스터(필요 시 별도 가상 AP 목록).
 - **Audio**: PCM 링 버퍼 DMA → Web Worker에서 메인 스레드 `AudioWorklet`으로 실제 샘플 전송.

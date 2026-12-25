@@ -247,4 +247,18 @@
 - `(h1 ^ h2) % 100_000`을 썼더니 JS의 비트 XOR가 **부호 있는 32비트 정수**를 뱉어서 IMSI가 `'4500587915-43668'`로 나왔다ㅋㅋ 5.2절에 내가 직접 `>>> 0` 쓰라고 적어놓고 또 당했네. `((h1 ^ h2) >>> 0) % 100_000`으로 바로 수정했다.
 - **여전히 미구현인 3칩**: `Wi-Fi (0x1000_8000)`, `Audio (0x1000_9000)`, `Sensor Hub (0x1000_A000)`는 DTB `status = "disabled"` 및 `BUS_FAULT / 0xFFFFFFFF` 격리 유지.
 
+---
 
+## 10. Elliot 정적 리뷰 반영 & 신뢰성/표준 경계 하드닝 (2026-12-25)
+
+### 10.1 직접 고친 핵심 버그 (P1 3건 + P2 4건 + 추가 감사)
+- **Worker IndexedDB 하이드레이션 경쟁 상태**: `BoardHydrationController`(`src/soc/hydration.ts`)를 도입해 보드당 단일 `hydrationPromise`로 중복 로드를 제거하고, `POWER_ON`/`STEP`/`HARD_RESET`/`PROBE`(쓰기)를 readiness barrier 뒤의 FIFO 큐로 직렬화했다. IndexedDB 미지원·거절 시 조용히 삼키지 않고 `volatile` / `degraded` 상태를 스냅샷(`storageHydration`)으로 노출한다.
+- **GICv3 SPI 매핑 불일치 & 누락된 4개 장치 연결**: `fdt.ts`에서 `IRQ_ID` 사용을 전면 제거하고 `spiSpecFromIntid(intid)`(`spiNumberFromIntid` 강제)로 통일했다. `Timer`(SPI 0 / INTID 32), `Display VSync`(SPI 4 / INTID 36), `Touch`(SPI 2 / INTID 34), `UFS`(SPI 3 / INTID 35)를 모두 단일 pending 상태에서 **GICv3 + 레거시 GIC 이중 발행**으로 연결했고, `CTRL`에서 `IRQ_ENABLE` 해제 시 양쪽 모두 즉시 deassert되도록 고쳤다. `sendUartRx`/`sendTouchEvent`의 WFI 깨우기 조건도 `gic || gicv3`로 수정했다.
+- **eSIM NVRAM 트랜잭션 보장 & 손상 레코드 보존**: `saveEsimProfile`/`clearEsimProfile`/`loadAllSectors`/`putSector`가 `tx.oncomplete`/`onerror`/`onabort`에 맞춰 settle되는 Promise를 반환하고, `EsimSecureElement` 내부 직렬 큐(`persistChain`)로 쓰기·삭제 순서를 보장한다. RAM 반영 상태(`READY`)와 NVRAM 커밋 상태(`volatile`/`idle`/`pending`/`committed`/`error`, `PERSISTENCE_ERROR`)를 분리했다. `activationCode`는 파생 후 영속 저장하지 않으며, 단일 검증기 `validateEsimNvramProfile()`가 `CORRUPT`/`UNSUPPORTED_VERSION` 레코드를 **자동 삭제하지 않고 원본 그대로 보존 격리**한다(사용자의 명시적 삭제 전까지 모뎀은 SIM 불가 반환).
+- **SIM 준비 상태와 가상 기지국 분리**: `BasebandModemDevice`에 `VirtualCellMode`(`'NO_SERVICE' | 'SEARCHING' | 'HOME' | 'ROAMING' | 'DENIED'`, 기본 데모 `'HOME'`)를 도입해 eSIM이 `READY`여도 무선 상태에 따라 미등록/`CSQ: 99,99`/로밍(`CREG: 0,5`, `"Be:Comm (Roaming)"`)이 정직하게 반영된다.
+- **테스트 & CI**: `package.json`에 `"test": "tsx --test src/soc/board.test.ts"` 추가, `.github/workflows/ci.yml`(Node 22: `npm ci`, `npm run lint`, `npm test`, `npm run build`) 추가. 단위 테스트는 **26/26 통과**, `tsc --noEmit` 0 에러.
+
+### 10.2 Be:Comm 가상 시뮬레이션의 정직한 경계
+- 본 구현은 **SGP.22-inspired local provisioning simulation** 및 **TS 27.007-inspired AT command subset**이다.
+- 실제 SM-DP+, ES9+ TLS 통신, eUICC 암호화 인증(SCP03/ECDSA), 무선 RF 물리 계층, 외부 인터넷/통신망 연결은 지원하지 않는다.
+- 또한 현재 컨테이너 환경에서는 **실제 브라우저 IndexedDB 리로드 영속성 자동화**와 **원격 GitHub Actions CI 실행**은 아직 직접 검증되지 않았다.

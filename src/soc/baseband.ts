@@ -1,10 +1,12 @@
 /**
- * Be:Comm 3GPP TS 27.007 Baseband Modem Controller (0x1000_6000)
+ * Be:Comm Virtual Baseband Modem Controller (0x1000_6000)
  *
- * Strictly coupled to the real eSIM Secure Element (0x1000_7000):
- *   - No valid eSIM profile -> `+CME ERROR: SIM not inserted`, unregistered (`+COPS: 0`), `+CSQ: 99,99`.
- *   - Valid eSIM profile -> `+CPIN: READY`, real IMSI/ICCID from eSIM, `+COPS: 0,0,"Be:Comm",7`, live RSSI/BER.
- *   - Fires hardware IRQ (GICv3 SPI 37 / legacy IRQ 5) on AT response, SMS arrival, and network state changes.
+ * Implements a TS 27.007-inspired AT command subset coupled to the virtual eSIM (0x1000_7000):
+ *   - Does NOT connect to a physical cellular radio, RF tower, or real internet/carrier.
+ *   - SIM readiness (AT+CPIN?) is strictly decoupled from virtual cell/network state.
+ *   - Interactive demo defaults virtualCellMode to 'HOME' (explicitly configurable), while
+ *     unit tests can set 'NO_SERVICE' | 'SEARCHING' | 'HOME' | 'ROAMING' | 'DENIED' directly.
+ *   - Single source-of-truth intStatus drives both GICv3 SPI 37 (SPI 5) and legacy GIC IRQ 5.
  */
 
 import { EsimSecureElement } from './esim';
@@ -19,6 +21,8 @@ import {
   BASEBAND_TX_BUF_SIZE,
 } from './memoryMap';
 
+export type VirtualCellMode = 'NO_SERVICE' | 'SEARCHING' | 'HOME' | 'ROAMING' | 'DENIED';
+
 export interface SmsMessage {
   index: number;
   sender: string;
@@ -29,6 +33,8 @@ export interface SmsMessage {
 
 export interface BasebandState {
   enabled: boolean;
+  simulatedNetwork: true;
+  virtualCellMode: VirtualCellMode;
   simReady: boolean;
   registered: boolean;
   regStat: number;
@@ -60,7 +66,10 @@ export class BasebandModemDevice {
   private rxQueue: number[] = [];
   private readonly rxSnapshot = new Uint8Array(BASEBAND_RX_BUF_SIZE);
 
-  private regStat = 0; // 0=not registered, 1=home network (Be:Comm)
+  // Explicit simulated cell environment (defaults to 'HOME' for interactive demo convenience).
+  // SIM presence never implicitly overrides this cell state.
+  private virtualCellMode: VirtualCellMode = 'HOME';
+  private regStat = 0; // 0=not reg, 1=home, 2=searching, 3=denied, 5=roaming
   private rssi = 99; // 99=unknown / no service
   private ber = 99;
   private customRssi = 24;
@@ -73,14 +82,31 @@ export class BasebandModemDevice {
   private lastResponse: string | null = null;
   private irqAsserted = false;
 
-  constructor(esim: EsimSecureElement, onIrqChange?: (asserted: boolean) => void) {
+  constructor(
+    esim: EsimSecureElement,
+    onIrqChange?: (asserted: boolean) => void,
+    options?: { initialVirtualCellMode?: VirtualCellMode },
+  ) {
     this.esim = esim;
     this.onIrqChange = onIrqChange;
-    this.syncNetworkFromEsim(false);
+    if (options?.initialVirtualCellMode) {
+      this.virtualCellMode = options.initialVirtualCellMode;
+    }
+    this.syncNetworkState(false);
   }
 
   public setOnIrqChange(cb: (asserted: boolean) => void): void {
     this.onIrqChange = cb;
+  }
+
+  public getVirtualCellMode(): VirtualCellMode {
+    return this.virtualCellMode;
+  }
+
+  /** Explicitly sets the simulated radio/cell environment independently of eSIM profile presence. */
+  public setVirtualCellMode(mode: VirtualCellMode): void {
+    this.virtualCellMode = mode;
+    this.syncNetworkState(true);
   }
 
   public reset(): void {
@@ -96,26 +122,54 @@ export class BasebandModemDevice {
     this.lastResponse = null;
     this.smsStore = [];
     this.nextSmsIndex = 1;
-    this.syncNetworkFromEsim(false);
+    this.syncNetworkState(false);
     this.updateIrqLine();
   }
 
-  /** Called whenever eSIM NVRAM changes (provisioned, hydrated, or deleted). */
+  /** Called whenever eSIM NVRAM changes (provisioned, hydrated, quarantined, or deleted). */
   public onEsimStateChanged(): void {
-    this.syncNetworkFromEsim(true);
+    this.syncNetworkState(true);
   }
 
-  private syncNetworkFromEsim(emitEvent: boolean): void {
+  private syncNetworkState(emitEvent: boolean): void {
     const prevReg = this.regStat;
     const prevRssi = this.rssi;
-    if ((this.ctrl & BASEBAND_CTRL.ENABLE) !== 0 && this.esim.hasActiveProfile()) {
-      this.regStat = 1; // Registered, home network
-      this.rssi = this.customRssi;
-      this.ber = this.customBer;
-    } else {
-      this.regStat = 0; // Not registered
+    const radioOn = (this.ctrl & BASEBAND_CTRL.ENABLE) !== 0;
+    const simReady = this.esim.hasActiveProfile();
+
+    if (!radioOn || !simReady) {
+      this.regStat = 0;
       this.rssi = 99;
       this.ber = 99;
+    } else {
+      switch (this.virtualCellMode) {
+        case 'HOME':
+          this.regStat = 1;
+          this.rssi = this.customRssi;
+          this.ber = this.customBer;
+          break;
+        case 'ROAMING':
+          this.regStat = 5;
+          this.rssi = this.customRssi;
+          this.ber = this.customBer;
+          break;
+        case 'SEARCHING':
+          this.regStat = 2;
+          this.rssi = 99;
+          this.ber = 99;
+          break;
+        case 'DENIED':
+          this.regStat = 3;
+          this.rssi = 99;
+          this.ber = 99;
+          break;
+        case 'NO_SERVICE':
+        default:
+          this.regStat = 0;
+          this.rssi = 99;
+          this.ber = 99;
+          break;
+      }
     }
 
     if (emitEvent && (this.regStat !== prevReg || this.rssi !== prevRssi)) {
@@ -127,14 +181,24 @@ export class BasebandModemDevice {
     }
   }
 
-  /** Updates virtual tower signal quality and raises a NET_STATE_CHANGED IRQ when registered. */
+  private isRegistered(): boolean {
+    return this.regStat === 1 || this.regStat === 5;
+  }
+
+  private getActiveOperator(): string | null {
+    if (!this.isRegistered()) return null;
+    const base = this.esim.getProfile()?.carrier ?? 'Be:Comm';
+    return this.regStat === 5 ? `${base} (Roaming)` : base;
+  }
+
+  /** Updates simulated virtual tower signal quality and raises NET_STATE_CHANGED when registered. */
   public setSignalStrength(rssi: number, ber = 0): void {
     this.customRssi = Math.max(0, Math.min(31, Math.floor(rssi)));
     this.customBer = Math.max(0, Math.min(7, Math.floor(ber)));
-    this.syncNetworkFromEsim(true);
+    this.syncNetworkState(true);
   }
 
-  /** Injects an inbound SMS into the modem and raises SMS_RECEIVED hardware IRQ. */
+  /** Injects an inbound simulated SMS into the modem and raises SMS_RECEIVED hardware IRQ. */
   public receiveSms(sender: string, body: string): SmsMessage {
     const msg: SmsMessage = {
       index: this.nextSmsIndex++,
@@ -179,12 +243,12 @@ export class BasebandModemDevice {
     }
   }
 
-  /** Executes a single 3GPP TS 27.007 AT command line and queues the modem response. */
+  /** Executes a single TS 27.007-inspired AT command line and queues the virtual modem response. */
   public executeAtCommand(rawInput: string): string {
     if ((this.ctrl & BASEBAND_CTRL.ENABLE) === 0) {
       return '';
     }
-    this.syncNetworkFromEsim(false);
+    this.syncNetworkState(false);
 
     const line = rawInput.replace(/\r|\n|\0/g, '').trim();
     const upper = line.toUpperCase();
@@ -193,6 +257,12 @@ export class BasebandModemDevice {
 
     let response = '';
     const profile = this.esim.hasActiveProfile() ? this.esim.getProfile() : null;
+    const simUnavailableMsg = () => {
+      const st = this.esim.getState().profileState;
+      if (st === 'CORRUPT') return '\r\n+CME ERROR: SIM failure\r\n';
+      if (st === 'UNSUPPORTED_VERSION') return '\r\n+CME ERROR: SIM wrong\r\n';
+      return '\r\n+CME ERROR: SIM not inserted\r\n';
+    };
 
     if (upper === '' || upper === 'AT') {
       response = '\r\nOK\r\n';
@@ -203,20 +273,18 @@ export class BasebandModemDevice {
       this.echo = true;
       response = '\r\nOK\r\n';
     } else if (upper === 'AT+CGMI') {
-      response = '\r\nBe:Comm\r\n\r\nOK\r\n';
+      response = '\r\nBe:Comm (Virtual)\r\n\r\nOK\r\n';
     } else if (upper === 'AT+CGMM') {
-      response = '\r\nBCM1-5G-MODEM\r\n\r\nOK\r\n';
+      response = '\r\nBCM1-VIRTUAL-MODEM\r\n\r\nOK\r\n';
     } else if (upper === 'AT+CPIN?') {
-      response = profile ? '\r\n+CPIN: READY\r\n\r\nOK\r\n' : '\r\n+CME ERROR: SIM not inserted\r\n';
+      response = profile ? '\r\n+CPIN: READY\r\n\r\nOK\r\n' : simUnavailableMsg();
     } else if (upper === 'AT+CIMI') {
-      response = profile ? `\r\n${profile.imsi}\r\n\r\nOK\r\n` : '\r\n+CME ERROR: SIM not inserted\r\n';
+      response = profile ? `\r\n${profile.imsi}\r\n\r\nOK\r\n` : simUnavailableMsg();
     } else if (upper === 'AT+CCID' || upper === 'AT+ICCID' || upper === 'AT+QCCID') {
-      response = profile ? `\r\n+CCID: ${profile.iccid}\r\n\r\nOK\r\n` : '\r\n+CME ERROR: SIM not inserted\r\n';
+      response = profile ? `\r\n+CCID: ${profile.iccid}\r\n\r\nOK\r\n` : simUnavailableMsg();
     } else if (upper === 'AT+COPS?') {
-      response =
-        profile && this.regStat === 1
-          ? `\r\n+COPS: 0,0,"${profile.carrier}",7\r\n\r\nOK\r\n`
-          : '\r\n+COPS: 0\r\n\r\nOK\r\n';
+      const op = this.getActiveOperator();
+      response = profile && op ? `\r\n+COPS: 0,0,"${op}",7\r\n\r\nOK\r\n` : '\r\n+COPS: 0\r\n\r\nOK\r\n';
     } else if (upper === 'AT+CREG?') {
       response = `\r\n+CREG: 0,${this.regStat}\r\n\r\nOK\r\n`;
     } else if (upper === 'AT+CGREG?') {
@@ -227,7 +295,7 @@ export class BasebandModemDevice {
       response = `\r\n+CSQ: ${this.rssi},${this.ber}\r\n\r\nOK\r\n`;
     } else if (upper === 'AT+CMGL' || upper.startsWith('AT+CMGL=')) {
       if (!profile) {
-        response = '\r\n+CME ERROR: SIM not inserted\r\n';
+        response = simUnavailableMsg();
       } else {
         const lines = this.smsStore.map(
           (m) => `+CMGL: ${m.index},"${m.read ? 'REC READ' : 'REC UNREAD'}","${m.sender}"\r\n${m.body}`,
@@ -236,7 +304,7 @@ export class BasebandModemDevice {
       }
     } else if (upper.startsWith('AT+CMGR=')) {
       if (!profile) {
-        response = '\r\n+CME ERROR: SIM not inserted\r\n';
+        response = simUnavailableMsg();
       } else {
         const idx = Number(upper.slice('AT+CMGR='.length));
         const msg = this.smsStore.find((m) => m.index === idx);
@@ -348,7 +416,7 @@ export class BasebandModemDevice {
         let s = 0;
         if ((this.ctrl & BASEBAND_CTRL.ENABLE) !== 0) s |= BASEBAND_STATUS.ONLINE;
         if (this.esim.hasActiveProfile()) s |= BASEBAND_STATUS.SIM_READY;
-        if (this.regStat === 1) s |= BASEBAND_STATUS.REGISTERED;
+        if (this.isRegistered()) s |= BASEBAND_STATUS.REGISTERED;
         if (this.rxQueue.length > 0) s |= BASEBAND_STATUS.RX_READY;
         return s >>> 0;
       }
@@ -392,7 +460,7 @@ export class BasebandModemDevice {
     switch (offset) {
       case BASEBAND_REG.CTRL:
         this.ctrl = v & 0x7;
-        this.syncNetworkFromEsim(true);
+        this.syncNetworkState(true);
         this.updateIrqLine();
         break;
       case BASEBAND_REG.TX_LEN:
@@ -419,7 +487,7 @@ export class BasebandModemDevice {
         } else if (v === BASEBAND_CMD.RESET_MODEM) {
           this.reset();
         } else if (v === BASEBAND_CMD.POLL_NETWORK) {
-          this.syncNetworkFromEsim(true);
+          this.syncNetworkState(true);
         }
         break;
       }
@@ -433,10 +501,12 @@ export class BasebandModemDevice {
   public getState(): BasebandState {
     return {
       enabled: (this.ctrl & BASEBAND_CTRL.ENABLE) !== 0,
+      simulatedNetwork: true,
+      virtualCellMode: this.virtualCellMode,
       simReady: this.esim.hasActiveProfile(),
-      registered: this.regStat === 1,
+      registered: this.isRegistered(),
       regStat: this.regStat,
-      operator: this.regStat === 1 ? (this.esim.getProfile()?.carrier ?? null) : null,
+      operator: this.getActiveOperator(),
       rssi: this.rssi,
       ber: this.ber,
       intStatus: this.intStatus,

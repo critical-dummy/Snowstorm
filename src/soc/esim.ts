@@ -1,11 +1,16 @@
 /**
- * Be:Comm eSIM Secure Element (eUICC) & Non-Volatile NVRAM Controller (0x1000_7000)
+ * Be:Comm Virtual eSIM Secure Element / NVRAM Controller (0x1000_7000)
  *
- * Implements factory-empty GSMA SGP.22-inspired LPA / SM-DP+ profile provisioning:
+ * Implements a factory-empty, SGP.22-inspired local provisioning simulation:
  *   - Ships strictly empty (NO_PROFILE) on fresh boot.
- *   - Provisioning via activation code stores a deterministic unique ICCID (898205...)
- *     and IMSI (45005... — Be:Comm virtual PLMN) into persistent NVRAM hooks (IndexedDB).
- *   - Preserves provisioned profile across hard resets / power cycles (real eUICC behavior).
+ *   - Accepts local Be:Comm activation string patterns and derives deterministic
+ *     virtual ICCID (898205..., 20 digits, Luhn-checked) and IMSI (45005..., 15 digits).
+ *   - Does NOT perform real GSMA SGP.22 / ES9+ / SM-DP+ downloads or eUICC cryptography.
+ *   - Raw activation codes are not persisted after deriving the virtual profile.
+ *   - Corrupt or unknown-version NVRAM records are preserved untouched (never auto-deleted)
+ *     and exposed as CORRUPT / UNSUPPORTED_VERSION until explicitly reset by the user.
+ *   - Distinguishes "active in RAM" from "committed to persistent NVRAM" via serialized
+ *     transaction promises and explicit PERSISTENCE_ERROR state reporting.
  */
 
 import {
@@ -19,33 +24,58 @@ import {
   ESIM_STR_BUF_SIZE,
 } from './memoryMap';
 
+export const ESIM_SCHEMA_VERSION = 1 as const;
+
+export const BECOMM_CARRIER_NAME = 'Be:Comm';
+export const BECOMM_MCC_MNC = 45005;
+export const BECOMM_ICCID_PREFIX = '898205';
+export const BECOMM_IMSI_PREFIX = '45005';
+
 export interface EsimNvramProfile {
   version: 1;
-  iccid: string; // 20-digit ICCID starting with 898205 (Luhn checked)
-  imsi: string; // 15-digit IMSI starting with 45005 (Be:Comm PLMN)
+  iccid: string; // 20-digit virtual ICCID starting with 898205 (Luhn checked)
+  imsi: string; // 15-digit virtual IMSI starting with 45005 (Be:Comm virtual PLMN)
   carrier: string; // "Be:Comm"
   mccMnc: number; // 45005
-  activationCode: string;
   provisionedAtMs: number;
   writeCount: number;
 }
 
+export type EsimProfileStateName =
+  | 'NO_PROFILE'
+  | 'READY'
+  | 'LOCKED'
+  | 'ERROR'
+  | 'CORRUPT'
+  | 'UNSUPPORTED_VERSION';
+
+export type EsimPersistenceState = 'volatile' | 'idle' | 'pending' | 'committed' | 'error';
+
+export type EsimValidationResult =
+  | { status: 'valid'; profile: EsimNvramProfile }
+  | { status: 'unsupported_version'; version: number; reason: string }
+  | { status: 'corrupt'; reason: string };
+
 export interface EsimState {
-  profileState: 'NO_PROFILE' | 'READY' | 'LOCKED' | 'ERROR';
+  profileState: EsimProfileStateName;
   hasProfile: boolean;
+  simulated: true;
   iccid: string | null;
   imsi: string | null;
   carrier: string | null;
   mccMnc: number;
   writeCount: number;
   persistentBacking: boolean;
+  persistenceState: EsimPersistenceState;
+  persistenceError: string | null;
+  recordDiagnostic: string | null;
   lastErr: number;
 }
 
 export interface EsimPersistenceHooks {
   persistentBacking?: boolean;
-  onSaveProfile?: (profile: EsimNvramProfile) => void;
-  onClearProfile?: () => void;
+  onSaveProfile?: (profile: EsimNvramProfile) => void | Promise<void>;
+  onClearProfile?: () => void | Promise<void>;
 }
 
 const textEncoder = new TextEncoder();
@@ -60,7 +90,7 @@ function fnv1aHash(input: string, seed = 0x811c_9dc5): number {
   return hash >>> 0;
 }
 
-function luhnCheckDigit(digitsWithoutCheck: string): number {
+export function computeLuhnCheckDigit(digitsWithoutCheck: string): number {
   let sum = 0;
   for (let i = digitsWithoutCheck.length - 1, pos = 0; i >= 0; i -= 1, pos += 1) {
     let d = digitsWithoutCheck.charCodeAt(i) - 48;
@@ -73,27 +103,97 @@ function luhnCheckDigit(digitsWithoutCheck: string): number {
   return (10 - (sum % 10)) % 10;
 }
 
+export function isValidIccidLuhn(iccid: string): boolean {
+  if (!/^\d{20}$/.test(iccid)) return false;
+  const expected = computeLuhnCheckDigit(iccid.slice(0, 19));
+  return iccid.charCodeAt(19) - 48 === expected;
+}
+
+/** Single canonical schema validator for persisted / hydrated eSIM NVRAM records. */
+export function validateEsimNvramProfile(value: unknown): EsimValidationResult {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return { status: 'corrupt', reason: 'Stored eSIM record is not a plain object' };
+  }
+  const rec = value as Record<string, unknown>;
+
+  if (typeof rec.version !== 'number' || !Number.isInteger(rec.version) || rec.version < 1) {
+    return { status: 'corrupt', reason: `Invalid schema version: ${String(rec.version)}` };
+  }
+  if (rec.version !== ESIM_SCHEMA_VERSION) {
+    return {
+      status: 'unsupported_version',
+      version: rec.version,
+      reason: `Unsupported eSIM schema version ${rec.version} (expected ${ESIM_SCHEMA_VERSION})`,
+    };
+  }
+
+  if (typeof rec.iccid !== 'string' || !rec.iccid.startsWith(BECOMM_ICCID_PREFIX)) {
+    return { status: 'corrupt', reason: `ICCID must start with ${BECOMM_ICCID_PREFIX}` };
+  }
+  if (!isValidIccidLuhn(rec.iccid)) {
+    return { status: 'corrupt', reason: 'ICCID must be 20 digits passing Luhn checksum' };
+  }
+
+  if (typeof rec.imsi !== 'string' || !/^\d{15}$/.test(rec.imsi) || !rec.imsi.startsWith(BECOMM_IMSI_PREFIX)) {
+    return { status: 'corrupt', reason: `IMSI must be 15 digits starting with ${BECOMM_IMSI_PREFIX}` };
+  }
+
+  if (typeof rec.carrier !== 'string' || rec.carrier.trim() !== BECOMM_CARRIER_NAME) {
+    return { status: 'corrupt', reason: `Carrier mismatch: expected ${BECOMM_CARRIER_NAME}` };
+  }
+  if (typeof rec.mccMnc !== 'number' || rec.mccMnc !== BECOMM_MCC_MNC) {
+    return { status: 'corrupt', reason: `MCC/MNC mismatch: expected ${BECOMM_MCC_MNC}` };
+  }
+  if (
+    typeof rec.provisionedAtMs !== 'number' ||
+    !Number.isFinite(rec.provisionedAtMs) ||
+    rec.provisionedAtMs <= 0
+  ) {
+    return { status: 'corrupt', reason: 'Invalid provisionedAtMs timestamp' };
+  }
+  if (
+    typeof rec.writeCount !== 'number' ||
+    !Number.isInteger(rec.writeCount) ||
+    rec.writeCount < 1
+  ) {
+    return { status: 'corrupt', reason: 'Invalid writeCount (must be integer >= 1)' };
+  }
+
+  // Explicitly construct a clean typed object without copying legacy/raw fields like activationCode.
+  return {
+    status: 'valid',
+    profile: {
+      version: ESIM_SCHEMA_VERSION,
+      iccid: rec.iccid,
+      imsi: rec.imsi,
+      carrier: BECOMM_CARRIER_NAME,
+      mccMnc: BECOMM_MCC_MNC,
+      provisionedAtMs: rec.provisionedAtMs,
+      writeCount: rec.writeCount,
+    },
+  };
+}
+
 function deriveBeCommProfile(activationCode: string, writeCount: number): EsimNvramProfile {
   const h1 = fnv1aHash(activationCode, 0x811c_9dc5);
   const h2 = fnv1aHash(activationCode, 0x9e37_79b9);
   const h3 = fnv1aHash(`${activationCode}:imsi`, 0x517c_c1b7);
 
-  // ICCID: 89 (Telecom) + 82 (KR) + 05 (Be:Comm) + 13 digits + 1 Luhn check digit = 20 digits
+  // Virtual ICCID: 89 (Telecom) + 82 (KR) + 05 (Be:Comm) + 13 digits + 1 Luhn check digit = 20 digits
   const iccidTail = `${String(h1 % 10_000_000).padStart(7, '0')}${String(h2 % 1_000_000).padStart(6, '0')}`;
-  const iccidBody = `898205${iccidTail}`;
-  const iccid = `${iccidBody}${luhnCheckDigit(iccidBody)}`;
+  const iccidBody = `${BECOMM_ICCID_PREFIX}${iccidTail}`;
+  const iccid = `${iccidBody}${computeLuhnCheckDigit(iccidBody)}`;
 
-  // IMSI: 450 (KR MCC) + 05 (Be:Comm MNC) + 10-digit MSIN = 15 digits
+  // Virtual IMSI: 450 (KR MCC) + 05 (Be:Comm MNC) + 10-digit MSIN = 15 digits
   const msin = `${String(h3 % 100_000).padStart(5, '0')}${String(((h1 ^ h2) >>> 0) % 100_000).padStart(5, '0')}`;
-  const imsi = `45005${msin}`;
+  const imsi = `${BECOMM_IMSI_PREFIX}${msin}`;
 
   return {
-    version: 1,
+    version: ESIM_SCHEMA_VERSION,
     iccid,
     imsi,
-    carrier: 'Be:Comm',
-    mccMnc: 45005,
-    activationCode,
+    carrier: BECOMM_CARRIER_NAME,
+    mccMnc: BECOMM_MCC_MNC,
     provisionedAtMs: Date.now(),
     writeCount,
   };
@@ -104,7 +204,7 @@ function isValidBeCommActivationCode(raw: string): boolean {
   if (trimmed.length < 8 || trimmed.length > ESIM_ACT_BUF_SIZE) {
     return false;
   }
-  // Accept GSMA SGP.22 LPA URI for Be:Comm or explicit Be:Comm provisioning code
+  // Accept SGP.22-inspired local URI for Be:Comm or explicit Be:Comm virtual test code
   const upper = trimmed.toUpperCase();
   if (upper.startsWith('LPA:1$')) {
     return upper.includes('BECOMM') && trimmed.split('$').length >= 3;
@@ -125,24 +225,48 @@ export class EsimSecureElement {
   private readonly carrierBuf = new Uint8Array(ESIM_STR_BUF_SIZE);
 
   private persistentBacking = false;
-  private onSaveProfile?: (profile: EsimNvramProfile) => void;
-  private onClearProfile?: () => void;
-  private onProfileChange?: (profile: EsimNvramProfile | null) => void;
+  private persistenceState: EsimPersistenceState = 'volatile';
+  private persistenceError: string | null = null;
+  private recordDiagnostic: string | null = null;
+  private quarantinedRawRecord: unknown = undefined;
+  private persistOpSeq = 0;
+  private persistChain: Promise<void> = Promise.resolve();
 
-  constructor(options?: EsimPersistenceHooks & { onProfileChange?: (profile: EsimNvramProfile | null) => void }) {
+  private onSaveProfile?: (profile: EsimNvramProfile) => void | Promise<void>;
+  private onClearProfile?: () => void | Promise<void>;
+  private onProfileChange?: (profile: EsimNvramProfile | null) => void;
+  private onPersistenceUpdate?: (state: EsimState) => void;
+
+  constructor(
+    options?: EsimPersistenceHooks & {
+      onProfileChange?: (profile: EsimNvramProfile | null) => void;
+      onPersistenceUpdate?: (state: EsimState) => void;
+    },
+  ) {
     this.persistentBacking = Boolean(options?.persistentBacking);
+    this.persistenceState = this.persistentBacking ? 'idle' : 'volatile';
     this.onSaveProfile = options?.onSaveProfile;
     this.onClearProfile = options?.onClearProfile;
     this.onProfileChange = options?.onProfileChange;
+    this.onPersistenceUpdate = options?.onPersistenceUpdate;
   }
 
   public setOnProfileChange(cb: (profile: EsimNvramProfile | null) => void): void {
     this.onProfileChange = cb;
   }
 
+  public setOnPersistenceUpdate(cb: (state: EsimState) => void): void {
+    this.onPersistenceUpdate = cb;
+  }
+
   public setPersistenceHooks(hooks: EsimPersistenceHooks): void {
     if (hooks.persistentBacking !== undefined) {
       this.persistentBacking = hooks.persistentBacking;
+      if (this.persistentBacking && this.persistenceState === 'volatile') {
+        this.persistenceState = 'idle';
+      } else if (!this.persistentBacking) {
+        this.persistenceState = 'volatile';
+      }
     }
     if (hooks.onSaveProfile) {
       this.onSaveProfile = hooks.onSaveProfile;
@@ -152,28 +276,101 @@ export class EsimSecureElement {
     }
   }
 
-  /** Hydrates a previously persisted NVRAM profile from IndexedDB / localStorage without re-saving. */
-  public hydrateProfile(profile: EsimNvramProfile | null): void {
-    this.profile = profile ? { ...profile } : null;
-    this.writeCount = profile?.writeCount ?? 0;
+  /** Awaits all queued save/delete persistence operations (useful in worker teardown and tests). */
+  public flushPersistence(): Promise<void> {
+    return this.persistChain;
+  }
+
+  private enqueuePersistence(opName: string, fn: () => void | Promise<void>): void {
+    if (!this.persistentBacking) {
+      this.persistenceState = 'volatile';
+      return;
+    }
+    const seq = ++this.persistOpSeq;
+    this.persistenceState = 'pending';
+    this.persistenceError = null;
+    this.onPersistenceUpdate?.(this.getState());
+
+    this.persistChain = this.persistChain
+      .then(() => Promise.resolve().then(fn))
+      .then(() => {
+        if (seq === this.persistOpSeq) {
+          this.persistenceState = 'committed';
+          this.persistenceError = null;
+          this.onPersistenceUpdate?.(this.getState());
+        }
+      })
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (seq === this.persistOpSeq) {
+          this.persistenceState = 'error';
+          this.persistenceError = `${opName} failed: ${msg}`;
+          this.lastErr = ESIM_ERR.PERSISTENCE_FAILED;
+          this.onPersistenceUpdate?.(this.getState());
+        }
+      });
+  }
+
+  /**
+   * Hydrates a persisted NVRAM record using strict schema validation without re-saving.
+   * Invalid or future-version records are preserved untouched (not auto-deleted) and
+   * transition the device to CORRUPT / UNSUPPORTED_VERSION rather than READY.
+   */
+  public hydrateProfile(rawRecord: unknown): EsimProfileStateName {
+    this.quarantinedRawRecord = undefined;
+    this.recordDiagnostic = null;
+
+    if (rawRecord === null || rawRecord === undefined) {
+      this.profile = null;
+      this.writeCount = 0;
+      this.syncStringBuffers();
+      this.profileState = ESIM_PROFILE_STATE.NO_PROFILE;
+      this.lastErr = ESIM_ERR.OK;
+      this.onProfileChange?.(null);
+      return 'NO_PROFILE';
+    }
+
+    const check = validateEsimNvramProfile(rawRecord);
+    if (check.status === 'valid') {
+      this.profile = { ...check.profile };
+      this.writeCount = check.profile.writeCount;
+      this.syncStringBuffers();
+      this.profileState = ESIM_PROFILE_STATE.READY;
+      this.lastErr = ESIM_ERR.OK;
+      this.onProfileChange?.({ ...this.profile });
+      return 'READY';
+    }
+
+    // Preserve raw payload untouched so recovery / future migration remains possible.
+    this.profile = null;
+    this.quarantinedRawRecord = rawRecord;
+    this.recordDiagnostic = check.reason;
     this.syncStringBuffers();
-    this.profileState = this.profile ? ESIM_PROFILE_STATE.READY : ESIM_PROFILE_STATE.NO_PROFILE;
-    this.lastErr = ESIM_ERR.OK;
-    this.onProfileChange?.(this.profile ? { ...this.profile } : null);
+    if (check.status === 'unsupported_version') {
+      this.profileState = ESIM_PROFILE_STATE.UNSUPPORTED_VERSION;
+      this.lastErr = ESIM_ERR.UNSUPPORTED_VERSION;
+      this.onProfileChange?.(null);
+      return 'UNSUPPORTED_VERSION';
+    }
+
+    this.profileState = ESIM_PROFILE_STATE.CORRUPT;
+    this.lastErr = ESIM_ERR.CORRUPT_RECORD;
+    this.onProfileChange?.(null);
+    return 'CORRUPT';
   }
 
   /** Soft/hard board reset preserves eUICC NVRAM contents unless wipeNvram=true. */
   public reset(wipeNvram = false): void {
     this.actBuf.fill(0);
     this.actLen = 0;
-    this.lastErr = ESIM_ERR.OK;
     if (wipeNvram) {
-      this.profile = null;
-      this.writeCount = 0;
-      this.syncStringBuffers();
-      this.profileState = ESIM_PROFILE_STATE.NO_PROFILE;
-      this.onClearProfile?.();
-      this.onProfileChange?.(null);
+      this.deleteProfile();
+    } else if (
+      this.profileState !== ESIM_PROFILE_STATE.CORRUPT &&
+      this.profileState !== ESIM_PROFILE_STATE.UNSUPPORTED_VERSION &&
+      this.persistenceState !== 'error'
+    ) {
+      this.lastErr = ESIM_ERR.OK;
     }
   }
 
@@ -185,8 +382,14 @@ export class EsimSecureElement {
     return this.profile ? { ...this.profile } : null;
   }
 
-  /** Direct programmatic LPA provisioning helper (also invoked by MMIO CMD=PROVISION). */
-  public provisionWithCode(activationCode: string): { ok: boolean; err: number; profile: EsimNvramProfile | null } {
+  public getQuarantinedRecord(): unknown {
+    return this.quarantinedRawRecord;
+  }
+
+  /** Direct programmatic virtual provisioning helper (also invoked by MMIO CMD=PROVISION). */
+  public provisionWithCode(
+    activationCode: string,
+  ): { ok: boolean; err: number; profile: EsimNvramProfile | null } {
     const clean = activationCode.replace(/\0/g, '').trim();
     if (!isValidBeCommActivationCode(clean)) {
       this.lastErr = ESIM_ERR.INVALID_CODE;
@@ -194,25 +397,36 @@ export class EsimSecureElement {
     }
     this.writeCount += 1;
     this.profile = deriveBeCommProfile(clean, this.writeCount);
+    this.quarantinedRawRecord = undefined;
+    this.recordDiagnostic = null;
     this.profileState = ESIM_PROFILE_STATE.READY;
     this.lastErr = ESIM_ERR.OK;
     this.syncStringBuffers();
-    this.onSaveProfile?.({ ...this.profile });
-    this.onProfileChange?.({ ...this.profile });
-    return { ok: true, err: ESIM_ERR.OK, profile: { ...this.profile } };
+    const snapshot = { ...this.profile };
+    if (this.onSaveProfile) {
+      this.enqueuePersistence('save', () => this.onSaveProfile!(snapshot));
+    }
+    this.onProfileChange?.({ ...snapshot });
+    return { ok: true, err: ESIM_ERR.OK, profile: { ...snapshot } };
   }
 
+  /** Explicitly clears active OR quarantined (CORRUPT / UNSUPPORTED_VERSION) profile record. */
   public deleteProfile(): boolean {
-    if (!this.profile) {
+    const hasQuarantined = this.quarantinedRawRecord !== undefined;
+    if (!this.profile && !hasQuarantined) {
       this.lastErr = ESIM_ERR.NO_PROFILE;
       return false;
     }
     this.profile = null;
+    this.quarantinedRawRecord = undefined;
+    this.recordDiagnostic = null;
     this.profileState = ESIM_PROFILE_STATE.NO_PROFILE;
     this.lastErr = ESIM_ERR.OK;
     this.writeCount += 1;
     this.syncStringBuffers();
-    this.onClearProfile?.();
+    if (this.onClearProfile) {
+      this.enqueuePersistence('delete', () => this.onClearProfile!());
+    }
     this.onProfileChange?.(null);
     return true;
   }
@@ -290,8 +504,16 @@ export class EsimSecureElement {
       case ESIM_REG.STATUS: {
         let s = ESIM_STATUS.PRESENT;
         if (this.hasActiveProfile()) s |= ESIM_STATUS.PROFILE_ACTIVE;
-        if (this.lastErr !== ESIM_ERR.OK) s |= ESIM_STATUS.ERROR;
+        if (this.persistenceState === 'pending') s |= ESIM_STATUS.BUSY;
+        if (
+          this.lastErr !== ESIM_ERR.OK ||
+          this.profileState === ESIM_PROFILE_STATE.CORRUPT ||
+          this.profileState === ESIM_PROFILE_STATE.UNSUPPORTED_VERSION
+        ) {
+          s |= ESIM_STATUS.ERROR;
+        }
         if (this.persistentBacking) s |= ESIM_STATUS.PERSISTENT_NVRAM;
+        if (this.persistenceState === 'error') s |= ESIM_STATUS.PERSISTENCE_ERROR;
         return s >>> 0;
       }
       case ESIM_REG.PROFILE_STATE:
@@ -349,8 +571,18 @@ export class EsimSecureElement {
         } else if (v === ESIM_CMD.DELETE_PROFILE) {
           this.deleteProfile();
         } else if (v === ESIM_CMD.QUERY_STATE) {
-          this.profileState = this.profile ? ESIM_PROFILE_STATE.READY : ESIM_PROFILE_STATE.NO_PROFILE;
-          this.lastErr = this.profile ? ESIM_ERR.OK : ESIM_ERR.NO_PROFILE;
+          if (
+            this.profileState === ESIM_PROFILE_STATE.CORRUPT ||
+            this.profileState === ESIM_PROFILE_STATE.UNSUPPORTED_VERSION
+          ) {
+            this.lastErr =
+              this.profileState === ESIM_PROFILE_STATE.UNSUPPORTED_VERSION
+                ? ESIM_ERR.UNSUPPORTED_VERSION
+                : ESIM_ERR.CORRUPT_RECORD;
+          } else {
+            this.profileState = this.profile ? ESIM_PROFILE_STATE.READY : ESIM_PROFILE_STATE.NO_PROFILE;
+            this.lastErr = this.profile ? ESIM_ERR.OK : ESIM_ERR.NO_PROFILE;
+          }
         } else {
           this.lastErr = ESIM_ERR.INVALID_CMD;
         }
@@ -360,22 +592,32 @@ export class EsimSecureElement {
   }
 
   public getState(): EsimState {
+    const profileState: EsimProfileStateName =
+      this.profileState === ESIM_PROFILE_STATE.READY
+        ? 'READY'
+        : this.profileState === ESIM_PROFILE_STATE.LOCKED
+          ? 'LOCKED'
+          : this.profileState === ESIM_PROFILE_STATE.CORRUPT
+            ? 'CORRUPT'
+            : this.profileState === ESIM_PROFILE_STATE.UNSUPPORTED_VERSION
+              ? 'UNSUPPORTED_VERSION'
+              : this.profileState === ESIM_PROFILE_STATE.ERROR
+                ? 'ERROR'
+                : 'NO_PROFILE';
+
     return {
-      profileState:
-        this.profileState === ESIM_PROFILE_STATE.READY
-          ? 'READY'
-          : this.profileState === ESIM_PROFILE_STATE.LOCKED
-            ? 'LOCKED'
-            : this.profileState === ESIM_PROFILE_STATE.ERROR
-              ? 'ERROR'
-              : 'NO_PROFILE',
+      profileState,
       hasProfile: this.hasActiveProfile(),
+      simulated: true,
       iccid: this.profile?.iccid ?? null,
       imsi: this.profile?.imsi ?? null,
       carrier: this.profile?.carrier ?? null,
       mccMnc: this.profile?.mccMnc ?? 0,
       writeCount: this.writeCount,
       persistentBacking: this.persistentBacking,
+      persistenceState: this.persistenceState,
+      persistenceError: this.persistenceError,
+      recordDiagnostic: this.recordDiagnostic,
       lastErr: this.lastErr,
     };
   }

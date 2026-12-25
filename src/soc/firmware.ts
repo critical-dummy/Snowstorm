@@ -234,10 +234,11 @@ export function buildSnowstromBootFirmware(): FirmwareImage {
   const sUfsErr = addString('[Err] Storage (0x10005000): Fail UFS1 ID or DMA mismatch\n');
   const sNl = addString('\n');
   const sProbeHdr = addString('--- Probing isolated / unimplemented peripherals ---\n');
-  const sEsimEmpty = addString('[Post] eSIM (0x10007000): Ok, ESIM NO_PROFILE (factory empty)\n');
-  const sEsimActive = addString('[Post] eSIM (0x10007000): Ok, ESIM profile active (NVRAM)\n');
+  const sEsimEmpty = addString('[Post] eSIM (0x10007000): Ok, ESIM NO_PROFILE (factory empty, virtual)\n');
+  const sEsimActive = addString('[Post] eSIM (0x10007000): Ok, ESIM virtual profile active (NVRAM)\n');
+  const sEsimCorrupt = addString('[Warn] eSIM (0x10007000): Quarantined record (CORRUPT/UNSUPPORTED)\n');
   const sEsimErr = addString('[Err] eSIM (0x10007000): Fail ESIM ID mismatch\n');
-  const sBbPrefix = addString('[Post] Baseband (0x10006000): Ok, BCM1 AT+CPIN? -> ');
+  const sBbPrefix = addString('[Post] Baseband (0x10006000): Ok, BCM1 virtual AT+CPIN? -> ');
   const sBbErr = addString('[Err] Baseband (0x10006000): Fail BCM1 ID mismatch\n');
   const sAtCpin = addString('AT+CPIN?\n');
   const sWifiOk = addString('[Ok] Wi-Fi/WLAN (0x10008000): Online\n');
@@ -763,7 +764,7 @@ export function buildSnowstromBootFirmware(): FirmwareImage {
   a.emit(asm.movz(1, UART_INT_RX, 0, 0));
   a.emit(asm.str(1, 19, UART0_REG.IMSC, 2));
 
-  // 13) Be:Comm eSIM Secure Element POST (0x1000_7000)
+  // 13) Be:Comm Virtual eSIM NVRAM POST (0x1000_7000)
   a.label('post_esim');
   a.emit(...asm.mov32(10, ESIM_BASE));
   a.emit(asm.ldr(1, 10, ESIM_REG.ID, 2));
@@ -771,7 +772,13 @@ export function buildSnowstromBootFirmware(): FirmwareImage {
   a.emit(asm.cmpReg(1, 2, 0));
   a.bCond(COND.NE, 'esim_fail');
   a.emit(asm.ldr(1, 10, ESIM_REG.PROFILE_STATE, 2));
-  a.cbnz(1, 'esim_has_profile', 0);
+  a.cbz(1, 'esim_empty', 0);
+  a.emit(asm.cmpImm(1, 1, 0)); // READY == 1
+  a.bCond(COND.EQ, 'esim_has_profile');
+  a.emit(...asm.mov32(0, sEsimCorrupt));
+  a.bl('uart_puts');
+  a.b('post_baseband');
+  a.label('esim_empty');
   a.emit(...asm.mov32(0, sEsimEmpty));
   a.bl('uart_puts');
   a.b('post_baseband');

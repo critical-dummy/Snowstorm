@@ -91,6 +91,12 @@ export interface BoardSnapshot {
   virtioBlkRequests: number;
   virtioConsoleTxBytes: number;
   uartStats: { txBytes: number; rxBytes: number; rxPending: number; enabled: boolean };
+  storageHydration?: {
+    status: 'idle' | 'hydrating' | 'persistent' | 'volatile' | 'degraded';
+    ufsPersistent: boolean;
+    esimPersistent: boolean;
+    diagnostic: string | null;
+  };
   totalFaults: number;
   trace: BusTraceEntry[];
   disasmWindow: DisasmLine[];
@@ -146,8 +152,9 @@ export class SnowBoardM1 {
     onStorageSectorWrite?: (lba: number, data: Uint8Array) => void;
     onStorageFlush?: () => void;
     persistentEsim?: boolean;
-    onEsimSave?: (profile: EsimNvramProfile) => void;
-    onEsimClear?: () => void;
+    onEsimSave?: (profile: EsimNvramProfile) => void | Promise<void>;
+    onEsimClear?: () => void | Promise<void>;
+    initialVirtualCellMode?: 'NO_SERVICE' | 'SEARCHING' | 'HOME' | 'ROAMING' | 'DENIED';
   }) {
     this.onUartChunk = options?.onUartChunk;
     this.onDisplayFlush = options?.onDisplayFlush;
@@ -165,7 +172,10 @@ export class SnowBoardM1 {
       }
     });
 
-    this.timer = new SystemTimerDevice(this.gic);
+    this.timer = new SystemTimerDevice(this.gic, (asserted) => {
+      if (asserted) this.gicv3.raiseSpi(SPI_INTID.TIMER);
+      else this.gicv3.clearSpi(SPI_INTID.TIMER);
+    });
 
     this.uart0 = new Uart0Device(
       (ch) => {
@@ -188,14 +198,24 @@ export class SnowBoardM1 {
       this.hardReset(this.powered);
     });
 
-    this.display = new DisplayController((state) => {
-      if (this.onDisplayFlush) {
-        const pixels = this.extractFramebufferPixels(state);
-        this.onDisplayFlush(state, pixels);
-      }
-    }, this.gic);
+    this.display = new DisplayController(
+      (state) => {
+        if (this.onDisplayFlush) {
+          const pixels = this.extractFramebufferPixels(state);
+          this.onDisplayFlush(state, pixels);
+        }
+      },
+      this.gic,
+      (asserted) => {
+        if (asserted) this.gicv3.raiseSpi(SPI_INTID.VSYNC);
+        else this.gicv3.clearSpi(SPI_INTID.VSYNC);
+      },
+    );
 
-    this.touch = new TouchController(this.gic);
+    this.touch = new TouchController(this.gic, (asserted) => {
+      if (asserted) this.gicv3.raiseSpi(SPI_INTID.TOUCH);
+      else this.gicv3.clearSpi(SPI_INTID.TOUCH);
+    });
     this.rtc = new RtcDevice();
     this.wdt = new WatchdogDevice(() => {
       this.hardReset(this.powered);
@@ -207,6 +227,10 @@ export class SnowBoardM1 {
       persistentBacking: options?.persistentStorage,
       onSectorWrite: options?.onStorageSectorWrite,
       onFlush: options?.onStorageFlush,
+      onIrqChange: (asserted) => {
+        if (asserted) this.gicv3.raiseSpi(SPI_INTID.STORAGE);
+        else this.gicv3.clearSpi(SPI_INTID.STORAGE);
+      },
     });
 
     this.virtioBlk = new VirtioBlkDevice(this.storage, (asserted) => {
@@ -225,15 +249,19 @@ export class SnowBoardM1 {
       onClearProfile: options?.onEsimClear,
     });
 
-    this.baseband = new BasebandModemDevice(this.esim, (asserted) => {
-      if (asserted) {
-        this.gic.raiseIrq(IRQ_ID.BASEBAND);
-        this.gicv3.raiseSpi(SPI_INTID.BASEBAND);
-      } else {
-        this.gic.clearIrq(IRQ_ID.BASEBAND);
-        this.gicv3.clearSpi(SPI_INTID.BASEBAND);
-      }
-    });
+    this.baseband = new BasebandModemDevice(
+      this.esim,
+      (asserted) => {
+        if (asserted) {
+          this.gic.raiseIrq(IRQ_ID.BASEBAND);
+          this.gicv3.raiseSpi(SPI_INTID.BASEBAND);
+        } else {
+          this.gic.clearIrq(IRQ_ID.BASEBAND);
+          this.gicv3.clearSpi(SPI_INTID.BASEBAND);
+        }
+      },
+      { initialVirtualCellMode: options?.initialVirtualCellMode },
+    );
 
     this.esim.setOnProfileChange(() => {
       this.baseband.onEsimStateChanged();
@@ -552,7 +580,12 @@ export class SnowBoardM1 {
 
   public sendUartRx(text: string): number {
     const pushed = this.uart0.pushRxText(text);
-    if (pushed > 0 && this.powered && this.cpu.waitingInterrupt && this.gic.hasPendingIrq()) {
+    if (
+      pushed > 0 &&
+      this.powered &&
+      this.cpu.waitingInterrupt &&
+      (this.gic.hasPendingIrq() || this.gicv3.hasPendingIrq(0))
+    ) {
       this.cpu.wakeInterrupt();
       this.running = true;
     }
@@ -565,7 +598,11 @@ export class SnowBoardM1 {
     }
     const disp = this.display.getState();
     const accepted = this.touch.pushEvent(x, y, state, disp.width, disp.height);
-    if (accepted && this.cpu.waitingInterrupt && this.gic.hasPendingIrq()) {
+    if (
+      accepted &&
+      this.cpu.waitingInterrupt &&
+      (this.gic.hasPendingIrq() || this.gicv3.hasPendingIrq(0))
+    ) {
       this.cpu.wakeInterrupt();
       this.running = true;
     }

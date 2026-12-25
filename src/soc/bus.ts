@@ -229,8 +229,8 @@ export class SystemBus {
       },
       gic: {
         id: 'gic',
-        name: 'GIC',
-        subsystem: 'Generic Interrupt Controller',
+        name: 'GIC (Legacy)',
+        subsystem: 'Legacy Compatibility Interrupt Controller',
         base: GIC_BASE,
         size: GIC_SIZE,
         state: 'ONLINE',
@@ -240,7 +240,7 @@ export class SystemBus {
         faultCount: 0,
         lastAccessAddr: null,
         lastFaultMsg: null,
-        detail: '32 IRQ lines · Distributor + CPU IAR/EOIR active',
+        detail: 'Legacy dual-route compat · GICv3 is authoritative in DTB',
       },
       gicv3: {
         id: 'gicv3',
@@ -425,7 +425,7 @@ export class SystemBus {
       baseband: {
         id: 'baseband',
         name: 'Baseband Modem',
-        subsystem: 'Be:Comm 3GPP TS 27.007 Radio & AT',
+        subsystem: 'Be:Comm Virtual Modem (TS 27.007-inspired)',
         base: BASEBAND_BASE,
         size: BASEBAND_SIZE,
         state: 'ONLINE',
@@ -435,12 +435,12 @@ export class SystemBus {
         faultCount: 0,
         lastAccessAddr: null,
         lastFaultMsg: null,
-        detail: 'BCM1 AT parser · eSIM-gated · GICv3 SPI 5 / IRQ 5',
+        detail: 'Virtual AT subset · simulated cell · GICv3 SPI 5 / IRQ 5',
       },
       esim: {
         id: 'esim',
         name: 'eSIM / NVRAM',
-        subsystem: 'Be:Comm Secure Element (eUICC)',
+        subsystem: 'Be:Comm Virtual eSIM (SGP.22-inspired local)',
         base: ESIM_BASE,
         size: ESIM_SIZE,
         state: 'ONLINE',
@@ -450,7 +450,7 @@ export class SystemBus {
         faultCount: 0,
         lastAccessAddr: null,
         lastFaultMsg: null,
-        detail: 'Factory-empty NVRAM · LPA/SM-DP+ provisioning (45005)',
+        detail: 'Factory-empty virtual NVRAM · local sim (PLMN 45005)',
       },
       wifi: {
         id: 'wifi',

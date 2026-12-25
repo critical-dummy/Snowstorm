@@ -185,6 +185,14 @@ export const SPI_INTID = {
   VIRTIO_CONSOLE: 49, // SPI 17
 } as const;
 
+/** Converts an architectural GICv3 SPI INTID (>= 32) into the Devicetree SPI number (INTID - 32). */
+export function spiNumberFromIntid(intid: number): number {
+  if (!Number.isInteger(intid) || intid < SPI_BASE) {
+    throw new Error(`Invalid GICv3 SPI INTID: ${intid}`);
+  }
+  return intid - SPI_BASE;
+}
+
 // VirtIO-MMIO v2 (Modern) Constants & Register Offsets (OASIS VirtIO 1.2)
 export const VIRTIO_MMIO_MAGIC = 0x7472_6976; // "virt"
 export const VIRTIO_MMIO_VERSION = 2;
@@ -447,7 +455,7 @@ export const BASEBAND_REG = {
   TX_DATA: 0x14, // W: push 1 ASCII byte into TX buffer ('\n' or '\r' auto-executes)
   RX_LEN: 0x18, // R: unread bytes in RX response FIFO
   RX_DATA: 0x1c, // R: pop 1 ASCII byte from RX response FIFO
-  REG_STATE: 0x20, // R: 3GPP registration state (0=unreg, 1=home, 2=searching, 3=denied)
+  REG_STATE: 0x20, // R: 3GPP-inspired registration state (0=unreg, 1=home, 2=searching, 3=denied, 5=roaming)
   SIGNAL_RSSI: 0x24, // R: CSQ RSSI (0..31, or 99=unknown)
   SIGNAL_BER: 0x28, // R: CSQ BER (0..7, or 99=unknown)
   INT_STATUS: 0x2c, // R: bit0=AT_RESP_READY, bit1=SMS_RECEIVED, bit2=NET_STATE_CHANGED
@@ -517,6 +525,7 @@ export const ESIM_STATUS = {
   BUSY: 1 << 2,
   ERROR: 1 << 3,
   PERSISTENT_NVRAM: 1 << 4,
+  PERSISTENCE_ERROR: 1 << 5,
 } as const;
 
 export const ESIM_PROFILE_STATE = {
@@ -524,6 +533,8 @@ export const ESIM_PROFILE_STATE = {
   READY: 1,
   LOCKED: 2,
   ERROR: 3,
+  CORRUPT: 4,
+  UNSUPPORTED_VERSION: 5,
 } as const;
 
 export const ESIM_CMD = {
@@ -538,6 +549,9 @@ export const ESIM_ERR = {
   NO_PROFILE: 2,
   INVALID_CMD: 3,
   BUF_OVERFLOW: 4,
+  CORRUPT_RECORD: 5,
+  UNSUPPORTED_VERSION: 6,
+  PERSISTENCE_FAILED: 7,
 } as const;
 
 export type DeviceId =

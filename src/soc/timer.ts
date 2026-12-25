@@ -29,10 +29,30 @@ export class SystemTimerDevice {
   private value = 0;
   private counter = 0n;
   private intPending = false;
+  private irqAsserted = false;
   private readonly gic: GicDevice;
+  private onIrqChange?: (asserted: boolean) => void;
 
-  constructor(gic: GicDevice) {
+  constructor(gic: GicDevice, onIrqChange?: (asserted: boolean) => void) {
     this.gic = gic;
+    this.onIrqChange = onIrqChange;
+  }
+
+  public setOnIrqChange(cb: (asserted: boolean) => void): void {
+    this.onIrqChange = cb;
+  }
+
+  private syncIrqLine(): void {
+    const want = this.intPending && (this.ctrl & CTRL_IRQ_ENABLE) !== 0;
+    if (want !== this.irqAsserted) {
+      this.irqAsserted = want;
+      if (want) {
+        this.gic.raiseIrq(IRQ_ID.TIMER);
+      } else {
+        this.gic.clearIrq(IRQ_ID.TIMER);
+      }
+      this.onIrqChange?.(want);
+    }
   }
 
   public reset(): void {
@@ -41,7 +61,9 @@ export class SystemTimerDevice {
     this.value = 0;
     this.counter = 0n;
     this.intPending = false;
+    this.irqAsserted = false;
     this.gic.clearIrq(IRQ_ID.TIMER);
+    this.onIrqChange?.(false);
   }
 
   public getState(): TimerState {
@@ -73,9 +95,7 @@ export class SystemTimerDevice {
 
     // Countdown expired
     this.intPending = true;
-    if ((this.ctrl & CTRL_IRQ_ENABLE) !== 0) {
-      this.gic.raiseIrq(IRQ_ID.TIMER);
-    }
+    this.syncIrqLine();
 
     if ((this.ctrl & CTRL_PERIODIC) !== 0) {
       const rem = (delta - this.value) % this.load;
@@ -118,6 +138,7 @@ export class SystemTimerDevice {
         if (!wasEnabled && (this.ctrl & CTRL_ENABLE) !== 0 && this.value === 0) {
           this.value = this.load >>> 0;
         }
+        this.syncIrqLine();
         break;
       }
       case TIMER_REG.LOAD:
@@ -127,7 +148,7 @@ export class SystemTimerDevice {
       case TIMER_REG.INT_CLEAR:
         if ((val & 1) !== 0) {
           this.intPending = false;
-          this.gic.clearIrq(IRQ_ID.TIMER);
+          this.syncIrqLine();
         }
         break;
       default:

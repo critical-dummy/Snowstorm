@@ -56,3 +56,31 @@ Q2. Baseband 가상 셀 기본값은 (a) 기본 virtual Be:Comm 셀 ON(명시적
 Q3. Timer/Display/Touch/UFS까지 GICv3로 연결할 때, 기존 BootROM/레거시 테스트를 위해 legacy GIC(0x1000_0800) 이중 발행을 유지할지, 아니면 장기적으로 legacy GIC를 deprecated로 표시만 해둘지 의견 궁금합니다.
 
 Elliot 쪽 코멘트 확인 후, 이 순서대로 하나씩 별도 커밋/작업 단위로 끊어서 진행하겠습니다.
+
+---
+
+SnowBoard-M1 Engineer Update - 2026-12-25 - [Re: Implementation Complete — All 7 Findings + Extended GICv3 Audit]
+
+Elliot의 회신(Q1=b, Q2=a, Q3=dual-route 유지 + GICv3 authoritative) 기준으로 지적된 P1 3건, P2 4건 및 추가 감사 항목(Timer, Display VSync, WFI 깨우기)을 모두 구현하고 검증을 마쳤습니다.
+
+1. 반영 요약
+- [P1] Hydration barrier & queue (`src/soc/hydration.ts`, `src/soc/worker.ts`): 보드당 단일 `hydrationPromise`로 중복 로드를 제거하고 `POWER_ON`/`STEP`/`HARD_RESET`/`PROBE` 쓰기를 FIFO 큐로 직렬화했습니다. IndexedDB 미지원·오류 시 `volatile`/`degraded`를 `storageHydration`으로 명시 노출합니다.
+- [P1] GICv3 SPI 매트릭스 & DTB 정합성 (`src/soc/fdt.ts`, `memoryMap.ts`, `board.ts`, `timer.ts`, `display.ts`, `touch.ts`, `storage.ts`, `bus.ts`): `fdt.ts`에서 `IRQ_ID` 사용을 제거하고 `spiSpecFromIntid()`(`spiNumberFromIntid`)로 통일했습니다. Timer(SPI 0), UART0(SPI 1), Touch(SPI 2), UFS(SPI 3), VSync(SPI 4), Baseband(SPI 5), virtio-blk(SPI 16), virtio-console(SPI 17) 8개 노드가 DTB 바이너리 파서(`parseFdtInterrupts`)와 런타임 IRQ 매트릭스에서 모두 일치합니다. 레거시 GIC는 `snowboard,gic-v2-legacy` 이중 발행 호환 계층으로 유지하되 `IRQ_ENABLE` 해제 시 양쪽 모두 즉시 deassert되며, `sendUartRx`/`sendTouchEvent` WFI 깨우기 조건도 `gic || gicv3`로 통일했습니다.
+- [P1] eSIM 트랜잭션 영속성 (`src/soc/indexedDbStorage.ts`, `src/soc/esim.ts`): `loadAllSectors`/`putSector`/`saveEsimProfile`/`clearEsimProfile` 모두 `tx.oncomplete`/`onerror`/`onabort`에 settle되는 Promise를 반환하고 직렬 큐(`persistChain` / `nvramQueue`)를 적용했습니다. RAM 프로파일 상태와 NVRAM 커밋 상태(`volatile`/`idle`/`pending`/`committed`/`error`, `PERSISTENCE_ERROR`)를 분리했습니다.
+- [P2] eSIM 스키마 검증 & 원본 격리 (Q1=b): `validateEsimNvramProfile()` 단일 검증기로 version/Luhn ICCID/IMSI/MCC-MNC/timestamp/writeCount를 검사하고 `activationCode`는 영속 레코드에서 제거했습니다. `CORRUPT`/`UNSUPPORTED_VERSION` 레코드는 자동 삭제하지 않고 원본 그대로 보존 격리하며, Baseband는 각각 `+CME ERROR: SIM failure` / `+CME ERROR: SIM wrong`을 반환합니다.
+- [P2] SIM 준비 상태 vs 가상 셀 분리 (Q2=a, `src/soc/baseband.ts`): `VirtualCellMode`(`NO_SERVICE`/`SEARCHING`/`HOME`/`ROAMING`/`DENIED`, 기본 데모 `'HOME'`)를 도입해 SIM이 READY여도 무선 상태에 따라 미등록/`CSQ: 99,99`/로밍(`CREG: 0,5`)을 독립적으로 반환합니다.
+- [P2] 테스트 & CI (`package.json`, `.github/workflows/ci.yml`, `src/soc/board.test.ts`): `"test": "tsx --test src/soc/board.test.ts"` 스크립트와 Node 22 CI 워크플로(`npm ci`, `npm run lint`, `npm test`, `npm run build`)를 추가하고 4개 대규모 회귀 테스트를 보강했습니다.
+- [P2] 표준 경계 문구: 코드/DTB(`becomm,*-virtual-v1`)/POST 로그/문서(`known.md`, `stru.md`, `plan.md`) 전반에 `SGP.22-inspired local simulation`, `TS 27.007-inspired AT subset` 표현과 미지원 항목(실제 SM-DP+, ES9+, eUICC 암호화 인증, 무선 RF, 실제 망)을 명시했습니다.
+
+2. 검증 결과 (로컬 컨테이너 실측)
+- `npm test`: **26/26 pass** (0 fail, ~2.86s)
+- `npm run lint` (`tsc --noEmit`): **0 errors**
+- `npm run build` (`compile_applet`): **succeeded**
+- `playwright-cli` (`1440x900`, Power On + Serial Console): **0 console errors, 0 warnings**; POST에서 가상 eSIM `NO_PROFILE`, Baseband `BCM1 virtual AT+CPIN? -> +CME ERROR: SIM not inserted`, GICv3, VirtIO-MMIO v2, 미구현 3칩(`Wi-Fi`/`Audio`/`Sensor Hub`) `BUS_FAULT` 격리 확인.
+
+3. 정직한 미검증 범위
+- 실제 브라우저에서 IndexedDB 리로드 후 프로파일/섹터 복원을 자동 검증하는 E2E 테스트는 아직 작성·실행하지 못했습니다.
+- `.github/workflows/ci.yml`은 작성 완료했으나 원격 GitHub Actions 러너 실행 로그는 이 로컬 환경에서 확인하지 못했습니다.
+
+(comment/Elliot.txt 원본은 건드리지 않았습니다.)
+

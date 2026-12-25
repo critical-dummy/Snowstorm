@@ -3,11 +3,12 @@
  * Runs the CPU Fetch-Decode-Execute clock loop off the main React UI thread.
  * Uses SharedArrayBuffer for System RAM when crossOriginIsolated === true;
  * otherwise uses ArrayBuffer honestly and reports actual backing mode.
- * Persists UFS storage sectors asynchronously in IndexedDB when available.
+ * Coordinates IndexedDB hydration through a single readiness barrier and FIFO command queue.
  */
 
 import { BoardSnapshot, ProbeResult, SnowBoardM1 } from './board';
 import { DisplayState } from './display';
+import { BoardHydrationController } from './hydration';
 import { UfsIndexedDbStore } from './indexedDbStorage';
 import { RAM_SIZE } from './memoryMap';
 import { TouchEventState } from './touch';
@@ -36,12 +37,11 @@ export type WorkerEvent =
   | { type: 'MEM_WINDOW'; reqId: number; address: number; bytes: ArrayBuffer };
 
 let board: SnowBoardM1 | null = null;
+let hydration: BoardHydrationController | null = null;
 let pendingUart = '';
 let cyclesPerTick = 25000;
 let tickTimer: ReturnType<typeof setInterval> | null = null;
 let lastSnapshotAt = 0;
-let idbStore: UfsIndexedDbStore | null = null;
-let storageHydrated = false;
 
 function post(msg: WorkerEvent, transfer?: Transferable[]): void {
   if (transfer && transfer.length > 0) {
@@ -72,42 +72,20 @@ function emitSnapshot(force = false): void {
     return;
   }
   lastSnapshotAt = now;
-  post({ type: 'SNAPSHOT', snapshot: board.getSnapshot(120) });
-}
-
-function hydrateStorageAsync(target: SnowBoardM1): void {
-  if (storageHydrated) return;
-  storageHydrated = true;
-  if (!idbStore) {
-    idbStore = new UfsIndexedDbStore();
+  const snap = board.getSnapshot(120);
+  if (hydration) {
+    snap.storageHydration = hydration.getState();
   }
-  const store = idbStore;
-  void Promise.all([store.loadAllSectors(), store.loadEsimProfile()]).then(([ufs, esim]) => {
-    if (ufs.available) {
-      for (const sec of ufs.sectors) {
-        target.storage.hydrateSector(sec.lba, sec.data);
-      }
-      target.storage.setPersistenceHooks({
-        persistentBacking: true,
-        onSectorWrite: (lba, data) => {
-          store.putSector(lba, data);
-        },
-      });
-    }
-    if (esim.available) {
-      target.esim.hydrateProfile(esim.profile);
-      target.esim.setPersistenceHooks({
-        persistentBacking: true,
-        onSaveProfile: (profile) => store.saveEsimProfile(profile),
-        onClearProfile: () => store.clearEsimProfile(),
-      });
-    }
-    emitSnapshot(true);
-  });
+  post({ type: 'SNAPSHOT', snapshot: snap });
 }
 
-function ensureBoard(sharedRam?: SharedArrayBuffer): SnowBoardM1 {
-  if (board) return board;
+function ensureBoard(sharedRam?: SharedArrayBuffer): {
+  board: SnowBoardM1;
+  hydration: BoardHydrationController;
+} {
+  if (board && hydration) {
+    return { board, hydration };
+  }
 
   let backingBuffer: ArrayBuffer | SharedArrayBuffer;
   if (sharedRam && typeof SharedArrayBuffer !== 'undefined') {
@@ -122,7 +100,7 @@ function ensureBoard(sharedRam?: SharedArrayBuffer): SnowBoardM1 {
     backingBuffer = new ArrayBuffer(RAM_SIZE);
   }
 
-  board = new SnowBoardM1({
+  const createdBoard = new SnowBoardM1({
     buffer: backingBuffer,
     onUartChunk: (ch) => {
       pendingUart += ch;
@@ -132,8 +110,19 @@ function ensureBoard(sharedRam?: SharedArrayBuffer): SnowBoardM1 {
     },
   });
 
-  hydrateStorageAsync(board);
-  return board;
+  const store = new UfsIndexedDbStore();
+  const createdHydration = new BoardHydrationController(store, () => {
+    emitSnapshot(true);
+  });
+
+  createdBoard.esim.setOnPersistenceUpdate(() => {
+    emitSnapshot(true);
+  });
+
+  board = createdBoard;
+  hydration = createdHydration;
+  void createdHydration.ensureHydrated(createdBoard);
+  return { board: createdBoard, hydration: createdHydration };
 }
 
 function startLoop(): void {
@@ -155,113 +144,112 @@ function startLoop(): void {
 
 self.addEventListener('message', (ev: MessageEvent<WorkerCommand>) => {
   const cmd = ev.data;
+  const ctx = ensureBoard(cmd.type === 'INIT' ? cmd.sharedRam : undefined);
+  const b = ctx.board;
+  const h = ctx.hydration;
 
-  switch (cmd.type) {
-    case 'INIT': {
-      ensureBoard(cmd.sharedRam);
-      startLoop();
-      emitSnapshot(true);
-      break;
-    }
-    case 'POWER_ON': {
-      const b = ensureBoard();
-      pendingUart = '';
-      b.powerOn();
-      b.stepCycles(Math.min(4000, cyclesPerTick));
-      flushUart();
-      emitSnapshot(true);
-      break;
-    }
-    case 'POWER_OFF': {
-      const b = ensureBoard();
-      flushUart();
-      b.powerOff();
-      postFrame(b.display.getState(), b.extractFramebufferPixels());
-      emitSnapshot(true);
-      break;
-    }
-    case 'PAUSE': {
-      const b = ensureBoard();
-      b.setRunning(false);
-      flushUart();
-      emitSnapshot(true);
-      break;
-    }
-    case 'RESUME': {
-      const b = ensureBoard();
-      b.setRunning(true);
-      emitSnapshot(true);
-      break;
-    }
-    case 'STEP': {
-      const b = ensureBoard();
-      if (!b.isPowered()) {
+  const needsHydration =
+    cmd.type === 'POWER_ON' ||
+    cmd.type === 'STEP' ||
+    cmd.type === 'HARD_RESET' ||
+    (cmd.type === 'PROBE' && cmd.kind === 'WRITE');
+
+  void h.enqueue(b, needsHydration, () => {
+    switch (cmd.type) {
+      case 'INIT': {
+        startLoop();
+        emitSnapshot(true);
+        break;
+      }
+      case 'POWER_ON': {
+        pendingUart = '';
         b.powerOn();
+        b.stepCycles(Math.min(4000, cyclesPerTick));
+        flushUart();
+        emitSnapshot(true);
+        break;
       }
-      b.setRunning(false);
-      b.stepCycles(cmd.count ?? 1);
-      flushUart();
-      emitSnapshot(true);
-      break;
-    }
-    case 'HARD_RESET': {
-      const b = ensureBoard();
-      pendingUart = '';
-      b.hardReset(true);
-      postFrame(b.display.getState(), b.extractFramebufferPixels());
-      emitSnapshot(true);
-      break;
-    }
-    case 'UART_RX': {
-      const b = ensureBoard();
-      b.sendUartRx(cmd.text);
-      if (b.isPowered() && !b.cpu.halted) {
-        b.stepCycles(1600);
+      case 'POWER_OFF': {
+        flushUart();
+        b.powerOff();
+        postFrame(b.display.getState(), b.extractFramebufferPixels());
+        emitSnapshot(true);
+        break;
       }
-      flushUart();
-      emitSnapshot(true);
-      break;
-    }
-    case 'TOUCH_EVENT': {
-      const b = ensureBoard();
-      const accepted = b.sendTouchEvent(cmd.x, cmd.y, cmd.state);
-      if (accepted && b.isPowered() && !b.cpu.halted) {
-        b.stepCycles(1600);
+      case 'PAUSE': {
+        b.setRunning(false);
+        flushUart();
+        emitSnapshot(true);
+        break;
       }
-      flushUart();
-      emitSnapshot(true);
-      break;
+      case 'RESUME': {
+        b.setRunning(true);
+        emitSnapshot(true);
+        break;
+      }
+      case 'STEP': {
+        if (!b.isPowered()) {
+          b.powerOn();
+        }
+        b.setRunning(false);
+        b.stepCycles(cmd.count ?? 1);
+        flushUart();
+        emitSnapshot(true);
+        break;
+      }
+      case 'HARD_RESET': {
+        pendingUart = '';
+        b.hardReset(true);
+        postFrame(b.display.getState(), b.extractFramebufferPixels());
+        emitSnapshot(true);
+        break;
+      }
+      case 'UART_RX': {
+        b.sendUartRx(cmd.text);
+        if (b.isPowered() && !b.cpu.halted) {
+          b.stepCycles(1600);
+        }
+        flushUart();
+        emitSnapshot(true);
+        break;
+      }
+      case 'TOUCH_EVENT': {
+        const accepted = b.sendTouchEvent(cmd.x, cmd.y, cmd.state);
+        if (accepted && b.isPowered() && !b.cpu.halted) {
+          b.stepCycles(1600);
+        }
+        flushUart();
+        emitSnapshot(true);
+        break;
+      }
+      case 'PROBE': {
+        const result = b.probeBus(cmd.kind, cmd.address, cmd.value ?? 0);
+        emitSnapshot(true);
+        post({ type: 'PROBE_RESULT', reqId: cmd.reqId, result });
+        break;
+      }
+      case 'READ_MEM': {
+        const win = b.readMemoryWindow(cmd.address, cmd.length);
+        const copy = new Uint8Array(win.bytes.byteLength);
+        copy.set(win.bytes);
+        post({ type: 'MEM_WINDOW', reqId: cmd.reqId, address: win.address, bytes: copy.buffer }, [
+          copy.buffer,
+        ]);
+        break;
+      }
+      case 'CLEAR_TRACE': {
+        b.bus.clearTrace();
+        emitSnapshot(true);
+        break;
+      }
+      case 'SET_SPEED': {
+        cyclesPerTick = Math.max(100, Math.min(200_000, cmd.cyclesPerTick));
+        break;
+      }
+      case 'REQUEST_SNAPSHOT': {
+        emitSnapshot(true);
+        break;
+      }
     }
-    case 'PROBE': {
-      const b = ensureBoard();
-      const result = b.probeBus(cmd.kind, cmd.address, cmd.value ?? 0);
-      emitSnapshot(true);
-      post({ type: 'PROBE_RESULT', reqId: cmd.reqId, result });
-      break;
-    }
-    case 'READ_MEM': {
-      const b = ensureBoard();
-      const win = b.readMemoryWindow(cmd.address, cmd.length);
-      const copy = new Uint8Array(win.bytes.byteLength);
-      copy.set(win.bytes);
-      post({ type: 'MEM_WINDOW', reqId: cmd.reqId, address: win.address, bytes: copy.buffer }, [
-        copy.buffer,
-      ]);
-      break;
-    }
-    case 'CLEAR_TRACE': {
-      const b = ensureBoard();
-      b.bus.clearTrace();
-      emitSnapshot(true);
-      break;
-    }
-    case 'SET_SPEED': {
-      cyclesPerTick = Math.max(100, Math.min(200_000, cmd.cyclesPerTick));
-      break;
-    }
-    case 'REQUEST_SNAPSHOT': {
-      emitSnapshot(true);
-      break;
-    }
-  }
+  });
 });

@@ -53,11 +53,13 @@ export class UfsStorageDevice {
   private dmaAddr = 0;
   private lastError: number = STORAGE_ERR.NONE;
   private intPending = false;
+  private irqAsserted = false;
   private readSectors = 0;
   private writeSectors = 0;
   private persistentBacking = false;
   private onSectorWrite?: (lba: number, data: Uint8Array) => void;
   private onFlush?: () => void;
+  private onIrqChange?: (asserted: boolean) => void;
 
   constructor(
     gic: GicDevice,
@@ -65,6 +67,7 @@ export class UfsStorageDevice {
       persistentBacking?: boolean;
       onSectorWrite?: (lba: number, data: Uint8Array) => void;
       onFlush?: () => void;
+      onIrqChange?: (asserted: boolean) => void;
     },
   ) {
     this.gic = gic;
@@ -72,6 +75,24 @@ export class UfsStorageDevice {
     this.persistentBacking = Boolean(options?.persistentBacking);
     this.onSectorWrite = options?.onSectorWrite;
     this.onFlush = options?.onFlush;
+    this.onIrqChange = options?.onIrqChange;
+  }
+
+  public setOnIrqChange(cb: (asserted: boolean) => void): void {
+    this.onIrqChange = cb;
+  }
+
+  private syncIrqLine(): void {
+    const want = this.intPending && (this.ctrl & CTRL_IRQ_ENABLE) !== 0;
+    if (want !== this.irqAsserted) {
+      this.irqAsserted = want;
+      if (want) {
+        this.gic.raiseIrq(IRQ_ID.STORAGE);
+      } else {
+        this.gic.clearIrq(IRQ_ID.STORAGE);
+      }
+      this.onIrqChange?.(want);
+    }
   }
 
   public setPersistenceHooks(options: {
@@ -124,9 +145,11 @@ export class UfsStorageDevice {
     this.dmaAddr = 0;
     this.lastError = STORAGE_ERR.NONE;
     this.intPending = false;
+    this.irqAsserted = false;
     this.readSectors = 0;
     this.writeSectors = 0;
     this.gic.clearIrq(IRQ_ID.STORAGE);
+    this.onIrqChange?.(false);
   }
 
   public getState(): StorageState {
@@ -179,6 +202,7 @@ export class UfsStorageDevice {
     switch (offset) {
       case STORAGE_REG.CTRL:
         this.ctrl = val & 0b11;
+        this.syncIrqLine();
         break;
       case STORAGE_REG.LBA:
         this.lba = val >>> 0;
@@ -189,7 +213,7 @@ export class UfsStorageDevice {
       case STORAGE_REG.INT_CLEAR:
         if ((val & 1) !== 0) {
           this.intPending = false;
-          this.gic.clearIrq(IRQ_ID.STORAGE);
+          this.syncIrqLine();
         }
         break;
       case STORAGE_REG.CMD:
@@ -250,8 +274,6 @@ export class UfsStorageDevice {
     }
 
     this.intPending = true;
-    if ((this.ctrl & CTRL_IRQ_ENABLE) !== 0) {
-      this.gic.raiseIrq(IRQ_ID.STORAGE);
-    }
+    this.syncIrqLine();
   }
 }

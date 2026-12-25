@@ -41,10 +41,17 @@ export class DisplayController {
   private frameCount = 0;
   private onFlush?: (state: DisplayState) => void;
   private gic?: GicDevice;
+  private onVsyncIrqChange?: (asserted: boolean) => void;
+  private vsyncIrqAsserted = false;
 
-  constructor(onFlush?: (state: DisplayState) => void, gic?: GicDevice) {
+  constructor(
+    onFlush?: (state: DisplayState) => void,
+    gic?: GicDevice,
+    onVsyncIrqChange?: (asserted: boolean) => void,
+  ) {
     this.onFlush = onFlush;
     this.gic = gic;
+    this.onVsyncIrqChange = onVsyncIrqChange;
   }
 
   public setOnFlush(cb: (state: DisplayState) => void): void {
@@ -55,10 +62,28 @@ export class DisplayController {
     this.gic = gic;
   }
 
+  public setOnVsyncIrqChange(cb: (asserted: boolean) => void): void {
+    this.onVsyncIrqChange = cb;
+  }
+
+  private syncVsyncIrqLine(): void {
+    const want = this.vsyncPending && this.vsyncIrqEnabled;
+    if (want !== this.vsyncIrqAsserted) {
+      this.vsyncIrqAsserted = want;
+      if (want) {
+        this.gic?.raiseIrq(IRQ_ID.VSYNC);
+      } else {
+        this.gic?.clearIrq(IRQ_ID.VSYNC);
+      }
+      this.onVsyncIrqChange?.(want);
+    }
+  }
+
   public reset(): void {
     this.enabled = false;
     this.vsyncIrqEnabled = false;
     this.vsyncPending = false;
+    this.vsyncIrqAsserted = false;
     this.vsyncCountdown = VSYNC_DEFAULT_PERIOD_CYCLES;
     this.width = DISPLAY_DEFAULT_WIDTH;
     this.height = DISPLAY_DEFAULT_HEIGHT;
@@ -67,6 +92,7 @@ export class DisplayController {
     this.dirty = false;
     this.frameCount = 0;
     this.gic?.clearIrq(IRQ_ID.VSYNC);
+    this.onVsyncIrqChange?.(false);
   }
 
   public getState(): DisplayState {
@@ -97,7 +123,7 @@ export class DisplayController {
     }
     this.vsyncCountdown = VSYNC_DEFAULT_PERIOD_CYCLES;
     this.vsyncPending = true;
-    this.gic?.raiseIrq(IRQ_ID.VSYNC);
+    this.syncVsyncIrqLine();
   }
 
   public read32(offset: number): number {
@@ -138,8 +164,8 @@ export class DisplayController {
         }
         if (!this.vsyncIrqEnabled) {
           this.vsyncPending = false;
-          this.gic?.clearIrq(IRQ_ID.VSYNC);
         }
+        this.syncVsyncIrqLine();
         return 'OK';
       case DISP_REG.WIDTH:
       case DISP_REG.HEIGHT:
@@ -155,7 +181,7 @@ export class DisplayController {
       case DISP_REG.VSYNC_INT_CLEAR:
         if ((val & 1) !== 0) {
           this.vsyncPending = false;
-          this.gic?.clearIrq(IRQ_ID.VSYNC);
+          this.syncVsyncIrqLine();
         }
         return 'OK';
       case DISP_REG.CMD:

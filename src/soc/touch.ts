@@ -37,10 +37,30 @@ export class TouchController {
   private state: TouchEventState = TOUCH_STATE.UP;
   private eventCount = 0;
   private intPending = false;
+  private irqAsserted = false;
   private readonly gic: GicDevice;
+  private onIrqChange?: (asserted: boolean) => void;
 
-  constructor(gic: GicDevice) {
+  constructor(gic: GicDevice, onIrqChange?: (asserted: boolean) => void) {
     this.gic = gic;
+    this.onIrqChange = onIrqChange;
+  }
+
+  public setOnIrqChange(cb: (asserted: boolean) => void): void {
+    this.onIrqChange = cb;
+  }
+
+  private syncIrqLine(): void {
+    const want = this.intPending && (this.ctrl & CTRL_IRQ_ENABLE) !== 0;
+    if (want !== this.irqAsserted) {
+      this.irqAsserted = want;
+      if (want) {
+        this.gic.raiseIrq(IRQ_ID.TOUCH);
+      } else {
+        this.gic.clearIrq(IRQ_ID.TOUCH);
+      }
+      this.onIrqChange?.(want);
+    }
   }
 
   public reset(): void {
@@ -50,7 +70,9 @@ export class TouchController {
     this.state = TOUCH_STATE.UP;
     this.eventCount = 0;
     this.intPending = false;
+    this.irqAsserted = false;
     this.gic.clearIrq(IRQ_ID.TOUCH);
+    this.onIrqChange?.(false);
   }
 
   public getState(): TouchControllerState {
@@ -80,10 +102,7 @@ export class TouchController {
     this.state = state;
     this.eventCount = (this.eventCount + 1) >>> 0;
     this.intPending = true;
-
-    if ((this.ctrl & CTRL_IRQ_ENABLE) !== 0) {
-      this.gic.raiseIrq(IRQ_ID.TOUCH);
-    }
+    this.syncIrqLine();
     return true;
   }
 
@@ -113,11 +132,12 @@ export class TouchController {
     switch (offset) {
       case TOUCH_REG.CTRL:
         this.ctrl = val & 0b11;
+        this.syncIrqLine();
         break;
       case TOUCH_REG.INT_CLEAR:
         if ((val & 1) !== 0) {
           this.intPending = false;
-          this.gic.clearIrq(IRQ_ID.TOUCH);
+          this.syncIrqLine();
         }
         break;
       default:

@@ -28,7 +28,6 @@ import {
   GIC_SIZE,
   GPU2D_BASE,
   GPU2D_SIZE,
-  IRQ_ID,
   LINUX_ARM64_IMAGE_MAGIC,
   PPI_ID,
   RAM_BASE,
@@ -38,6 +37,7 @@ import {
   SENSOR_BASE,
   SENSOR_SIZE,
   SMP_CORE_COUNT,
+  SPI_INTID,
   STORAGE_BASE,
   STORAGE_SIZE,
   TIMER_BASE,
@@ -53,7 +53,13 @@ import {
   WDT_SIZE,
   WIFI_BASE,
   WIFI_SIZE,
+  spiNumberFromIntid,
 } from './memoryMap';
+
+/** Formats a GICv3 3-cell SPI interrupt specifier: <GIC_SPI spiNum triggerFlags>. */
+export function spiSpecFromIntid(intid: number, triggerFlags = 4): [number, number, number] {
+  return [0, spiNumberFromIntid(intid), triggerFlags];
+}
 
 const FDT_BEGIN_NODE = 0x0000_0001;
 const FDT_END_NODE = 0x0000_0002;
@@ -248,9 +254,9 @@ export function buildSnowBoardDtb(
   ]);
   b.endNode();
 
-  // /interrupt-controller@10000800 — Legacy SnowBoard-M1 GICv2-style controller
+  // /interrupt-controller@10000800 — Legacy compatibility GICv2-style controller (non-authoritative)
   b.beginNode('interrupt-controller@10000800');
-  b.propString('compatible', 'snowboard,gic-v2');
+  b.propString('compatible', 'snowboard,gic-v2-legacy');
   b.propU32('#interrupt-cells', 3);
   b.propBytes('interrupt-controller', []);
   b.propReg64(GIC_BASE, GIC_SIZE);
@@ -273,7 +279,7 @@ export function buildSnowBoardDtb(
   b.beginNode('virtio_mmio@a000000');
   b.propString('compatible', 'virtio,mmio');
   b.propReg64(VIRTIO_BLK_BASE, VIRTIO_SIZE);
-  b.propU32Array('interrupts', [0, 16, 1]);
+  b.propU32Array('interrupts', spiSpecFromIntid(SPI_INTID.VIRTIO_BLK, 1));
   b.propString('status', 'okay');
   b.endNode();
 
@@ -281,19 +287,19 @@ export function buildSnowBoardDtb(
   b.beginNode('virtio_mmio@a000200');
   b.propString('compatible', 'virtio,mmio');
   b.propReg64(VIRTIO_CONSOLE_BASE, VIRTIO_SIZE);
-  b.propU32Array('interrupts', [0, 17, 1]);
+  b.propU32Array('interrupts', spiSpecFromIntid(SPI_INTID.VIRTIO_CONSOLE, 1));
   b.propString('status', 'okay');
   b.endNode();
 
-  // /pl011@10001000
+  // /pl011@10001000 (SPI 1, INTID 33)
   b.beginNode('pl011@10001000');
   b.propStringList('compatible', ['arm,pl011', 'arm,primecell']);
   b.propReg64(UART0_BASE, UART0_SIZE);
-  b.propU32Array('interrupts', [0, 1, 4]); // SPI 1 -> INTID 33
+  b.propU32Array('interrupts', spiSpecFromIntid(SPI_INTID.UART0, 4));
   b.propString('status', 'okay');
   b.endNode();
 
-  // /framebuffer@2000000
+  // /framebuffer@2000000 (VSync SPI 4, INTID 36)
   b.beginNode('framebuffer@2000000');
   b.propString('compatible', 'simple-framebuffer');
   b.propReg64(DISPLAY_FB_ADDR, DISPLAY_DEFAULT_WIDTH * DISPLAY_DEFAULT_HEIGHT * 4);
@@ -301,26 +307,33 @@ export function buildSnowBoardDtb(
   b.propU32('height', DISPLAY_DEFAULT_HEIGHT);
   b.propU32('stride', DISPLAY_DEFAULT_WIDTH * 4);
   b.propString('format', 'r8g8b8a8');
+  b.propU32Array('interrupts', spiSpecFromIntid(SPI_INTID.VSYNC, 4));
   b.propString('status', 'okay');
   b.endNode();
 
-  // Implemented core peripherals
-  const onlinePeriphs = [
-    { name: 'touch@10003000', compat: 'snowboard,touch-v1', addr: TOUCH_BASE, size: TOUCH_SIZE, irq: IRQ_ID.TOUCH },
-    { name: 'rtc@10004000', compat: 'snowboard,rtc-v1', addr: RTC_BASE, size: RTC_SIZE, irq: null },
-    { name: 'watchdog@10004400', compat: 'snowboard,wdt-v1', addr: WDT_BASE, size: WDT_SIZE, irq: null },
-    { name: 'gpu2d@10004800', compat: 'snowboard,gpu2d-v1', addr: GPU2D_BASE, size: GPU2D_SIZE, irq: null },
-    { name: 'battery@10004c00', compat: 'snowboard,battery-v1', addr: BATTERY_BASE, size: BATTERY_SIZE, irq: null },
-    { name: 'ufs@10005000', compat: 'snowboard,ufs-v1', addr: STORAGE_BASE, size: STORAGE_SIZE, irq: IRQ_ID.STORAGE },
-    { name: 'baseband@10006000', compat: 'becomm,baseband-v1', addr: BASEBAND_BASE, size: BASEBAND_SIZE, irq: IRQ_ID.BASEBAND },
-    { name: 'esim@10007000', compat: 'becomm,esim-v1', addr: ESIM_BASE, size: ESIM_SIZE, irq: null },
+  // Implemented core peripherals (all GICv3 SPIs derived strictly from SPI_INTID)
+  const onlinePeriphs: Array<{
+    name: string;
+    compat: string;
+    addr: number;
+    size: number;
+    spiIntid: number | null;
+  }> = [
+    { name: 'touch@10003000', compat: 'snowboard,touch-v1', addr: TOUCH_BASE, size: TOUCH_SIZE, spiIntid: SPI_INTID.TOUCH },
+    { name: 'rtc@10004000', compat: 'snowboard,rtc-v1', addr: RTC_BASE, size: RTC_SIZE, spiIntid: null },
+    { name: 'watchdog@10004400', compat: 'snowboard,wdt-v1', addr: WDT_BASE, size: WDT_SIZE, spiIntid: null },
+    { name: 'gpu2d@10004800', compat: 'snowboard,gpu2d-v1', addr: GPU2D_BASE, size: GPU2D_SIZE, spiIntid: null },
+    { name: 'battery@10004c00', compat: 'snowboard,battery-v1', addr: BATTERY_BASE, size: BATTERY_SIZE, spiIntid: null },
+    { name: 'ufs@10005000', compat: 'snowboard,ufs-v1', addr: STORAGE_BASE, size: STORAGE_SIZE, spiIntid: SPI_INTID.STORAGE },
+    { name: 'baseband@10006000', compat: 'becomm,baseband-virtual-v1', addr: BASEBAND_BASE, size: BASEBAND_SIZE, spiIntid: SPI_INTID.BASEBAND },
+    { name: 'esim@10007000', compat: 'becomm,esim-virtual-v1', addr: ESIM_BASE, size: ESIM_SIZE, spiIntid: null },
   ];
   for (const p of onlinePeriphs) {
     b.beginNode(p.name);
     b.propString('compatible', p.compat);
     b.propReg64(p.addr, p.size);
-    if (p.irq !== null) {
-      b.propU32Array('interrupts', [0, p.irq, 4]);
+    if (p.spiIntid !== null) {
+      b.propU32Array('interrupts', spiSpecFromIntid(p.spiIntid, 4));
     }
     b.propString('status', 'okay');
     b.endNode();
@@ -340,10 +353,11 @@ export function buildSnowBoardDtb(
     b.endNode();
   }
 
-  // Timer aperture reference node
+  // System Timer MMIO aperture node (SPI 0, INTID 32)
   b.beginNode('sys-timer@10000c00');
   b.propString('compatible', 'snowboard,timer-v1');
   b.propReg64(TIMER_BASE, TIMER_SIZE);
+  b.propU32Array('interrupts', spiSpecFromIntid(SPI_INTID.TIMER, 4));
   b.propString('status', 'okay');
   b.endNode();
 
@@ -444,6 +458,58 @@ export function parseFdtSummary(bytes: Uint8Array): FdtSummary {
     disabledNodes,
     nodes,
   };
+}
+
+/** Extracts `interrupts` u32 cell arrays keyed by DTB node name for end-to-end GICv3 verification. */
+export function parseFdtInterrupts(bytes: Uint8Array): Record<string, number[]> {
+  const out: Record<string, number[]> = {};
+  if (bytes.byteLength < 40) return out;
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const magic = dv.getUint32(0, false);
+  const totalSize = dv.getUint32(4, false);
+  const offStruct = dv.getUint32(8, false);
+  const offStrings = dv.getUint32(12, false);
+  if (magic !== FDT_MAGIC || totalSize > bytes.byteLength) return out;
+
+  const readCStr = (offset: number): string => {
+    let end = offset;
+    while (end < bytes.byteLength && bytes[end] !== 0) end += 1;
+    return textDecoder.decode(bytes.subarray(offset, end));
+  };
+
+  let cur = offStruct;
+  const stack: string[] = [];
+  while (cur + 4 <= totalSize) {
+    const token = dv.getUint32(cur, false);
+    cur += 4;
+    if (token === FDT_BEGIN_NODE) {
+      const name = readCStr(cur);
+      cur += textEncoder.encode(name).byteLength + 1;
+      cur = (cur + 3) & ~3;
+      stack.push(name);
+    } else if (token === FDT_END_NODE) {
+      stack.pop();
+    } else if (token === FDT_PROP) {
+      if (cur + 8 > totalSize) break;
+      const len = dv.getUint32(cur, false);
+      const nameOff = dv.getUint32(cur + 4, false);
+      cur += 8;
+      const propName = readCStr(offStrings + nameOff);
+      if (propName === 'interrupts' && len >= 4 && (len & 3) === 0 && cur + len <= totalSize) {
+        const nodeName = stack[stack.length - 1] ?? '/';
+        const cells: number[] = [];
+        for (let i = 0; i < len; i += 4) {
+          cells.push(dv.getUint32(cur + i, false));
+        }
+        out[nodeName] = cells;
+      }
+      cur += len;
+      cur = (cur + 3) & ~3;
+    } else if (token === FDT_END) {
+      break;
+    }
+  }
+  return out;
 }
 
 export interface LinuxArm64Header {

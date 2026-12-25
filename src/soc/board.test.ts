@@ -27,6 +27,7 @@ import {
   ESIM_ID_VALUE,
   ESIM_PROFILE_STATE,
   ESIM_REG,
+  ESIM_STATUS,
   FDT_MAGIC,
   GICD_BASE,
   GICR_BASE,
@@ -52,6 +53,7 @@ import {
   RTC_REG,
   SENSOR_BASE,
   SMP_CORE_COUNT,
+  SPI_BASE,
   SPI_INTID,
   STORAGE_BASE,
   STORAGE_CMD,
@@ -84,9 +86,17 @@ import {
   WDT_KICK_MAGIC,
   WDT_REG,
   WIFI_BASE,
+  spiNumberFromIntid,
 } from './memoryMap';
 import { ARCH_SYSREG, COND, SYSREG, asm, disassemble } from './isa';
-import { parseLinuxArm64ImageHeader, wrapWithLinuxArm64Header } from './fdt';
+import { parseFdtInterrupts, parseLinuxArm64ImageHeader, wrapWithLinuxArm64Header } from './fdt';
+import {
+  EsimNvramProfile,
+  EsimSecureElement,
+  isValidIccidLuhn,
+  validateEsimNvramProfile,
+} from './esim';
+import { BoardHydrationController, StoragePersistenceAdapter } from './hydration';
 
 test('SystemBus routes RAM and all core MMIO peripherals cleanly', () => {
   const board = new SnowBoardM1();
@@ -301,8 +311,8 @@ test('BootROM POST verifies all 6 core blocks, isolates 5 unimplemented blocks, 
   assert.match(log, /\[Post\]\s+GPU2D.*Ok/);
   assert.match(log, /\[Post\]\s+Battery.*Ok/);
   assert.match(log, /\[Post\]\s+Storage.*Ok.*boot#1/);
-  assert.match(log, /\[Post\]\s+eSIM \(0x10007000\): Ok, ESIM NO_PROFILE \(factory empty\)/);
-  assert.match(log, /\[Post\]\s+Baseband \(0x10006000\): Ok, BCM1 AT\+CPIN\? -> \+CME ERROR: SIM not inserted/);
+  assert.match(log, /\[Post\]\s+eSIM \(0x10007000\): Ok, ESIM NO_PROFILE \(factory empty, virtual\)/);
+  assert.match(log, /\[Post\]\s+Baseband \(0x10006000\): Ok, BCM1 virtual AT\+CPIN\? -> \+CME ERROR: SIM not inserted/);
   assert.match(log, /\[Fault\]\s+Wi-Fi\/WLAN\s+\(0x10008000\).*0xFFFFFFFF/);
   assert.match(log, /\[Fault\]\s+Audio\s+\(0x10009000\).*0xFFFFFFFF/);
   assert.match(log, /\[Fault\]\s+Sensor Hub\s+\(0x1000A000\).*0xFFFFFFFF/);
@@ -1299,18 +1309,20 @@ test('Extended ARMv8-A instructions (ADR/ADRP, CSEL*, CLZ/RBIT/REV*, SBFM/UBFM/E
   assert.equal(disassemble(asm.tlbiVmalle1()), 'TLBI');
 });
 
-test('eSIM Secure Element ships NO_PROFILE, validates LPA activation code, and persists across hard reset', () => {
-  let savedProfile: ReturnType<SnowBoardM1['esim']['getProfile']> = null;
+test('eSIM Secure Element ships NO_PROFILE, validates LPA activation code, and persists across hard reset', async () => {
+  const capture: { savedProfile: ReturnType<SnowBoardM1['esim']['getProfile']> } = {
+    savedProfile: null,
+  };
   let clearedCount = 0;
 
   const board = new SnowBoardM1({
     persistentEsim: true,
     onEsimSave: (p) => {
-      savedProfile = p;
+      capture.savedProfile = p;
     },
     onEsimClear: () => {
       clearedCount += 1;
-      savedProfile = null;
+      capture.savedProfile = null;
     },
   });
   board.powerOn();
@@ -1339,7 +1351,8 @@ test('eSIM Secure Element ships NO_PROFILE, validates LPA activation code, and p
   assert.equal(board.bus.read32(ESIM_BASE + ESIM_REG.LAST_ERR), ESIM_ERR.OK);
   assert.equal(board.bus.read32(ESIM_BASE + ESIM_REG.PROFILE_STATE), ESIM_PROFILE_STATE.READY);
   assert.equal(board.bus.read32(ESIM_BASE + ESIM_REG.MCC_MNC), 45005);
-  assert.ok(savedProfile !== null);
+  await board.esim.flushPersistence();
+  assert.ok(capture.savedProfile !== null);
 
   const readMmioCStr = (addr: number, maxLen: number): string => {
     let out = '';
@@ -1365,6 +1378,7 @@ test('eSIM Secure Element ships NO_PROFILE, validates LPA activation code, and p
 
   // Explicit DELETE_PROFILE wipes NVRAM back to NO_PROFILE
   board.bus.write32(ESIM_BASE + ESIM_REG.CMD, ESIM_CMD.DELETE_PROFILE);
+  await board.esim.flushPersistence();
   assert.equal(clearedCount, 1);
   assert.equal(board.bus.read32(ESIM_BASE + ESIM_REG.PROFILE_STATE), ESIM_PROFILE_STATE.NO_PROFILE);
   assert.equal(board.bus.read32(ESIM_BASE + ESIM_REG.ICCID_LEN), 0);
@@ -1439,4 +1453,375 @@ test('Baseband 3GPP AT modem strictly gates registration on eSIM and raises GICv
   assert.equal(board.bus.read32(BASEBAND_BASE + BASEBAND_REG.REG_STATE), 0);
   assert.match(sendAt('AT+CPIN?'), /\+CME ERROR: SIM not inserted/);
   assert.match(sendAt('AT+CSQ'), /\+CSQ: 99,99/);
+});
+
+test('Hydration barrier prevents boot/write races, deduplicates reads, and reports volatile/degraded modes', async () => {
+  const helperEsim = new EsimSecureElement();
+  const seeded = helperEsim.provisionWithCode('LPA:1$smdp.becomm.kr$SEED-2026').profile!;
+  const seededSector = new Uint8Array(STORAGE_SECTOR_SIZE);
+  new DataView(seededSector.buffer).setUint32(0, 0xfeed_face, true);
+
+  let loadSectorCalls = 0;
+  let loadEsimCalls = 0;
+  const capture: { savedDuringQueue: EsimNvramProfile | null } = { savedDuringQueue: null };
+  let releaseHydration!: () => void;
+  const gate = new Promise<void>((res) => {
+    releaseHydration = res;
+  });
+
+  const delayedStore: StoragePersistenceAdapter = {
+    async loadAllSectors() {
+      loadSectorCalls += 1;
+      await gate;
+      return { available: true, sectors: [{ lba: 3, data: seededSector }] };
+    },
+    async putSector() {},
+    async loadEsimProfile() {
+      loadEsimCalls += 1;
+      await gate;
+      return { available: true, status: 'ok', profile: seeded, rawRecord: seeded, reason: null };
+    },
+    async saveEsimProfile(p) {
+      capture.savedDuringQueue = p;
+    },
+    async clearEsimProfile() {},
+  };
+
+  const board = new SnowBoardM1();
+  const controller = new BoardHydrationController(delayedStore);
+
+  // Fire duplicate INIT/hydration calls plus POWER_ON and a write BEFORE hydration settles
+  const p1 = controller.ensureHydrated(board);
+  const p2 = controller.ensureHydrated(board);
+  assert.equal(p1, p2);
+  assert.equal(controller.getState().status, 'hydrating');
+
+  let seenEsimOnBoot = false;
+  let seenSectorOnBoot = 0;
+  const bootTask = controller.enqueue(board, true, () => {
+    board.powerOn();
+    seenEsimOnBoot = board.esim.hasActiveProfile();
+    seenSectorOnBoot = new DataView(board.storage.readSectorDirect(3).buffer).getUint32(0, true);
+  });
+
+  // Queue a new profile write while hydration is still pending -> must run AFTER restore
+  const writeTask = controller.enqueue(board, true, async () => {
+    const res = board.esim.provisionWithCode('LPA:1$smdp.becomm.kr$QUEUED-NEW');
+    assert.equal(res.ok, true);
+    await board.esim.flushPersistence();
+  });
+
+  // Release delayed DB reads
+  releaseHydration();
+  await Promise.all([p1, bootTask, writeTask]);
+
+  assert.equal(loadSectorCalls, 1);
+  assert.equal(loadEsimCalls, 1);
+  assert.equal(seenEsimOnBoot, true);
+  assert.equal(seenSectorOnBoot, 0xfeed_face);
+  assert.equal(controller.getState().status, 'persistent');
+  assert.ok(capture.savedDuringQueue !== null);
+  assert.notEqual(capture.savedDuringQueue.iccid, seeded.iccid);
+  assert.equal(board.esim.getProfile()?.iccid, capture.savedDuringQueue.iccid);
+
+  // Unavailable IndexedDB enters explicit volatile mode without hanging
+  const volatileBoard = new SnowBoardM1();
+  const volatileCtrl = new BoardHydrationController({
+    async loadAllSectors() {
+      return { available: false, sectors: [], reason: 'IndexedDB unavailable' };
+    },
+    async putSector() {
+      throw new Error('unavailable');
+    },
+    async loadEsimProfile() {
+      return { available: false, status: 'unavailable', profile: null, rawRecord: null, reason: 'unavailable' };
+    },
+    async saveEsimProfile() {
+      throw new Error('unavailable');
+    },
+    async clearEsimProfile() {
+      throw new Error('unavailable');
+    },
+  });
+  const volState = await volatileCtrl.ensureHydrated(volatileBoard);
+  assert.equal(volState.status, 'volatile');
+  assert.equal(volatileBoard.esim.getState().persistenceState, 'volatile');
+
+  // Rejected hydration exposes degraded state cleanly
+  const badBoard = new SnowBoardM1();
+  const badCtrl = new BoardHydrationController({
+    async loadAllSectors() {
+      throw new Error('disk exploded');
+    },
+    async putSector() {},
+    async loadEsimProfile() {
+      return { available: true, status: 'empty', profile: null, rawRecord: null, reason: null };
+    },
+    async saveEsimProfile() {},
+    async clearEsimProfile() {},
+  });
+  const degState = await badCtrl.ensureHydrated(badBoard);
+  assert.equal(degState.status, 'degraded');
+  assert.match(degState.diagnostic ?? '', /disk exploded/);
+});
+
+test('GICv3 interrupt matrix & DTB SPI specifiers match end-to-end across all 8 SPI sources', () => {
+  const board = new SnowBoardM1();
+  board.powerOn();
+
+  // 1) Parse real big-endian DTB binary and assert every node matches SPI_INTID - SPI_BASE
+  const dtbIrqs = parseFdtInterrupts(board.dtb);
+  const expectedDtb: Array<[string, number, number]> = [
+    ['sys-timer@10000c00', SPI_INTID.TIMER, 4],
+    ['pl011@10001000', SPI_INTID.UART0, 4],
+    ['touch@10003000', SPI_INTID.TOUCH, 4],
+    ['ufs@10005000', SPI_INTID.STORAGE, 4],
+    ['framebuffer@2000000', SPI_INTID.VSYNC, 4],
+    ['baseband@10006000', SPI_INTID.BASEBAND, 4],
+    ['virtio_mmio@a000000', SPI_INTID.VIRTIO_BLK, 1],
+    ['virtio_mmio@a000200', SPI_INTID.VIRTIO_CONSOLE, 1],
+  ];
+  for (const [node, intid, flags] of expectedDtb) {
+    assert.deepEqual(
+      dtbIrqs[node],
+      [0, spiNumberFromIntid(intid), flags],
+      `DTB node ${node} must match GICv3 SPI ${intid - SPI_BASE}`,
+    );
+  }
+  assert.notEqual(IRQ_ID.TOUCH, spiNumberFromIntid(SPI_INTID.TOUCH));
+  assert.notEqual(IRQ_ID.STORAGE, spiNumberFromIntid(SPI_INTID.STORAGE));
+
+  // Enable GICv3 Distributor + Core 0 CPU interface (legacy GIC intentionally OFF for GICv3-only test!)
+  board.bus.write32(GICD_BASE + GICV3_REG.GICD_CTLR, 0x2);
+  board.bus.write32(GICR_BASE + GICV3_REG.GICR_WAKER, 0);
+  board.gicv3.writeIccReg('ICC_IGRPEN1_EL1', 0, 1n);
+
+  const enableSpiOnCore = (intid: number, coreId: number) => {
+    const spi = spiNumberFromIntid(intid);
+    board.bus.write32(GICD_BASE + GICV3_REG.GICD_ISENABLER0 + 4, 1 << spi);
+    board.bus.write32(GICD_BASE + GICV3_REG.GICD_IROUTER + 0x100 + spi * 8, coreId);
+  };
+  const verifyGicv3RoundTrip = (intid: number, coreId: number, clearFn: () => void) => {
+    assert.equal(board.gicv3.hasPendingIrq(coreId), true, `INTID ${intid} must pend on core ${coreId}`);
+    assert.equal(board.gicv3.acknowledgeIrq(coreId), intid, `IAR must return INTID ${intid}`);
+    clearFn();
+    board.gicv3.endOfInterrupt(coreId, intid);
+    assert.equal(board.gicv3.hasPendingIrq(coreId), false, `INTID ${intid} must clear after EOI`);
+  };
+
+  // Timer (SPI 0, INTID 32)
+  enableSpiOnCore(SPI_INTID.TIMER, 0);
+  board.bus.write32(TIMER_BASE + TIMER_REG.LOAD, 2);
+  board.bus.write32(TIMER_BASE + TIMER_REG.CTRL, 0b101);
+  board.timer.tick(2);
+  verifyGicv3RoundTrip(SPI_INTID.TIMER, 0, () => board.bus.write32(TIMER_BASE + TIMER_REG.INT_CLEAR, 1));
+
+  // Display VSync (SPI 4, INTID 36)
+  enableSpiOnCore(SPI_INTID.VSYNC, 0);
+  board.bus.write32(DISPLAY_BASE + DISP_REG.CTRL, 0b11);
+  board.display.tickVsync(10_000);
+  verifyGicv3RoundTrip(SPI_INTID.VSYNC, 0, () =>
+    board.bus.write32(DISPLAY_BASE + DISP_REG.VSYNC_INT_CLEAR, 1),
+  );
+
+  // Touch (SPI 2, INTID 34) + WFI wake-up under GICv3-only!
+  enableSpiOnCore(SPI_INTID.TOUCH, 0);
+  board.cpu.waitingInterrupt = true;
+  assert.equal(board.sendTouchEvent(40, 80, TOUCH_STATE.DOWN), true);
+  assert.equal(board.cpu.waitingInterrupt, false, 'Touch GICv3 SPI must wake CPU from WFI');
+  verifyGicv3RoundTrip(SPI_INTID.TOUCH, 0, () => board.bus.write32(TOUCH_BASE + TOUCH_REG.INT_CLEAR, 1));
+
+  // UFS Storage (SPI 3, INTID 35) routed to Core 1
+  enableSpiOnCore(SPI_INTID.STORAGE, 1);
+  board.gicv3.writeIccReg('ICC_IGRPEN1_EL1', 1, 1n);
+  board.bus.write32(STORAGE_BASE + STORAGE_REG.LBA, 0);
+  board.bus.write32(STORAGE_BASE + STORAGE_REG.DMA_ADDR, UFS_DMA_RX_ADDR);
+  board.bus.write32(STORAGE_BASE + STORAGE_REG.CMD, STORAGE_CMD.READ);
+  verifyGicv3RoundTrip(SPI_INTID.STORAGE, 1, () =>
+    board.bus.write32(STORAGE_BASE + STORAGE_REG.INT_CLEAR, 1),
+  );
+
+  // UART0 RX (SPI 1, INTID 33) + WFI wake-up under GICv3-only!
+  enableSpiOnCore(SPI_INTID.UART0, 0);
+  board.uart0.write32(0x38, 1 << 4); // IMSC RXIM
+  board.cpu.waitingInterrupt = true;
+  board.sendUartRx('x');
+  assert.equal(board.cpu.waitingInterrupt, false, 'UART0 GICv3 SPI must wake CPU from WFI');
+  verifyGicv3RoundTrip(SPI_INTID.UART0, 0, () => board.uart0.read32(0));
+
+  // Baseband (SPI 5, INTID 37)
+  enableSpiOnCore(SPI_INTID.BASEBAND, 0);
+  board.baseband.executeAtCommand('AT');
+  verifyGicv3RoundTrip(SPI_INTID.BASEBAND, 0, () =>
+    board.bus.write32(BASEBAND_BASE + BASEBAND_REG.INT_CLEAR, 0x7),
+  );
+
+  // Disabling Touch IRQ_ENABLE must deassert both legacy GIC and GICv3
+  board.bus.write32(GIC_BASE + GIC_REG.GICD_CTLR, 1);
+  board.bus.write32(GIC_BASE + GIC_REG.GICC_CTLR, 1);
+  board.bus.write32(GIC_BASE + GIC_REG.GICD_ISENABLER0, 1 << IRQ_ID.TOUCH);
+  board.sendTouchEvent(10, 10, TOUCH_STATE.DOWN);
+  assert.equal(board.gic.hasPendingIrq(), true);
+  assert.equal(board.gicv3.hasPendingIrq(0), true);
+  board.bus.write32(TOUCH_BASE + TOUCH_REG.CTRL, 0x1); // disable IRQ_ENABLE
+  assert.equal(board.gic.hasPendingIrq(), false);
+  assert.equal(board.gicv3.hasPendingIrq(0), false);
+});
+
+test('eSIM persistence is serialized/observable, rejects invalid schemas, and preserves CORRUPT/UNSUPPORTED_VERSION records', async () => {
+  const ops: string[] = [];
+  let failNextSave = false;
+  let failNextClear = false;
+  const capture: { lastSaved: EsimNvramProfile | null } = { lastSaved: null };
+  let releaseFirstSave!: () => void;
+  const firstSaveGate = new Promise<void>((res) => {
+    releaseFirstSave = res;
+  });
+
+  const board = new SnowBoardM1({
+    persistentEsim: true,
+    onEsimSave: async (p) => {
+      ops.push(`save-start:${p.writeCount}`);
+      if (ops.length === 1) await firstSaveGate;
+      if (failNextSave) {
+        failNextSave = false;
+        throw new Error('quota exceeded');
+      }
+      capture.lastSaved = p;
+      ops.push(`save-end:${p.writeCount}`);
+    },
+    onEsimClear: async () => {
+      ops.push('clear-start');
+      if (failNextClear) {
+        failNextClear = false;
+        throw new Error('tx aborted');
+      }
+      capture.lastSaved = null;
+      ops.push('clear-end');
+    },
+  });
+
+  // Rapid provision -> delete -> provision must serialize in exact order
+  const r1 = board.esim.provisionWithCode('LPA:1$smdp.becomm.kr$ONE-0001');
+  assert.equal(r1.ok, true);
+  assert.equal(board.esim.getState().persistenceState, 'pending');
+  assert.equal('activationCode' in (r1.profile as unknown as Record<string, unknown>), false);
+  board.esim.deleteProfile();
+  const r2 = board.esim.provisionWithCode('LPA:1$smdp.becomm.kr$TWO-0002');
+  assert.equal(r2.ok, true);
+
+  releaseFirstSave();
+  await board.esim.flushPersistence();
+
+  assert.deepEqual(ops, [
+    'save-start:1',
+    'save-end:1',
+    'clear-start',
+    'clear-end',
+    'save-start:3',
+    'save-end:3',
+  ]);
+  assert.equal(board.esim.getState().persistenceState, 'committed');
+  assert.ok(capture.lastSaved !== null);
+  assert.equal(capture.lastSaved.iccid, r2.profile?.iccid);
+  assert.equal(isValidIccidLuhn(capture.lastSaved.iccid), true);
+
+  // Failed save exposes PERSISTENCE_ERROR distinctly from READY RAM profile
+  failNextSave = true;
+  board.esim.provisionWithCode('LPA:1$smdp.becomm.kr$FAIL-SAVE');
+  await board.esim.flushPersistence();
+  assert.equal(board.esim.getState().profileState, 'READY');
+  assert.equal(board.esim.getState().persistenceState, 'error');
+  assert.match(board.esim.getState().persistenceError ?? '', /quota exceeded/);
+  assert.ok((board.bus.read32(ESIM_BASE + ESIM_REG.STATUS) & ESIM_STATUS.PERSISTENCE_ERROR) !== 0);
+
+  // Failed delete reports persistence error instead of claiming durable removal
+  failNextClear = true;
+  board.esim.deleteProfile();
+  await board.esim.flushPersistence();
+  assert.equal(board.esim.getState().persistenceState, 'error');
+  assert.match(board.esim.getState().persistenceError ?? '', /tx aborted/);
+
+  // Canonical schema validator rejects malformed records & flags future versions
+  assert.equal(validateEsimNvramProfile(r2.profile).status, 'valid');
+  assert.equal(validateEsimNvramProfile({ ...r2.profile!, version: 99 }).status, 'unsupported_version');
+  assert.equal(validateEsimNvramProfile({ ...r2.profile!, iccid: '898205123' }).status, 'corrupt');
+  assert.equal(
+    validateEsimNvramProfile({
+      ...r2.profile!,
+      iccid: `${r2.profile!.iccid.slice(0, 19)}${(Number(r2.profile!.iccid[19]) + 1) % 10}`,
+    }).status,
+    'corrupt',
+  );
+  assert.equal(validateEsimNvramProfile({ ...r2.profile!, imsi: '45005ABCDE12345' }).status, 'corrupt');
+  assert.equal(validateEsimNvramProfile({ ...r2.profile!, mccMnc: 45008 }).status, 'corrupt');
+
+  // Corrupt & unsupported-version records are preserved untouched (not auto-deleted)
+  let deletedOnHydrate = 0;
+  const qBoard = new SnowBoardM1({
+    persistentEsim: true,
+    onEsimClear: () => {
+      deletedOnHydrate += 1;
+    },
+  });
+  const corruptRaw = { version: 1, iccid: 'BAD', imsi: 'BAD' };
+  assert.equal(qBoard.esim.hydrateProfile(corruptRaw), 'CORRUPT');
+  assert.equal(qBoard.esim.hasActiveProfile(), false);
+  assert.deepEqual(qBoard.esim.getQuarantinedRecord(), corruptRaw);
+  assert.equal(deletedOnHydrate, 0);
+  assert.match(qBoard.baseband.executeAtCommand('AT+CPIN?'), /\+CME ERROR: SIM failure/);
+
+  const futureRaw = { ...r2.profile!, version: 2 };
+  assert.equal(qBoard.esim.hydrateProfile(futureRaw), 'UNSUPPORTED_VERSION');
+  assert.equal(qBoard.esim.hasActiveProfile(), false);
+  assert.deepEqual(qBoard.esim.getQuarantinedRecord(), futureRaw);
+  assert.equal(deletedOnHydrate, 0);
+  assert.match(qBoard.baseband.executeAtCommand('AT+CPIN?'), /\+CME ERROR: SIM wrong/);
+
+  // Explicit user delete clears quarantined record
+  assert.equal(qBoard.esim.deleteProfile(), true);
+  await qBoard.esim.flushPersistence();
+  assert.equal(qBoard.esim.getState().profileState, 'NO_PROFILE');
+  assert.equal(deletedOnHydrate, 1);
+});
+
+test('Baseband decouples SIM readiness from virtual cell state (NO_SERVICE/SEARCHING/HOME/ROAMING/DENIED)', () => {
+  const board = new SnowBoardM1({ initialVirtualCellMode: 'NO_SERVICE' });
+  board.powerOn();
+
+  // Active eSIM with NO_SERVICE: CPIN READY, but unregistered & unknown signal (99,99)
+  const prov = board.esim.provisionWithCode('LPA:1$smdp.becomm.kr$CELL-TEST');
+  assert.equal(prov.ok, true);
+  assert.match(board.baseband.executeAtCommand('AT+CPIN?'), /\+CPIN: READY/);
+  assert.match(board.baseband.executeAtCommand('AT+CREG?'), /\+CREG: 0,0/);
+  assert.match(board.baseband.executeAtCommand('AT+COPS?'), /\+COPS: 0\r?\n/);
+  assert.match(board.baseband.executeAtCommand('AT+CSQ'), /\+CSQ: 99,99/);
+
+  // SEARCHING -> CREG 0,2, no operator, unknown signal
+  board.baseband.setVirtualCellMode('SEARCHING');
+  assert.match(board.baseband.executeAtCommand('AT+CREG?'), /\+CREG: 0,2/);
+  assert.match(board.baseband.executeAtCommand('AT+CSQ'), /\+CSQ: 99,99/);
+
+  // DENIED -> CREG 0,3, no operator, unknown signal
+  board.baseband.setVirtualCellMode('DENIED');
+  assert.match(board.baseband.executeAtCommand('AT+CREG?'), /\+CREG: 0,3/);
+  assert.match(board.baseband.executeAtCommand('AT+COPS?'), /\+COPS: 0\r?\n/);
+
+  // HOME -> CREG 0,1, Be:Comm operator, live signal
+  board.baseband.setVirtualCellMode('HOME');
+  assert.match(board.baseband.executeAtCommand('AT+CREG?'), /\+CREG: 0,1/);
+  assert.match(board.baseband.executeAtCommand('AT+COPS?'), /\+COPS: 0,0,"Be:Comm",7/);
+  assert.match(board.baseband.executeAtCommand('AT+CSQ'), /\+CSQ: 24,0/);
+
+  // ROAMING -> CREG 0,5, roaming operator
+  board.baseband.setVirtualCellMode('ROAMING');
+  assert.match(board.baseband.executeAtCommand('AT+CREG?'), /\+CREG: 0,5/);
+  assert.match(board.baseband.executeAtCommand('AT+COPS?'), /\+COPS: 0,0,"Be:Comm \(Roaming\)",7/);
+
+  // Removing SIM drops registration even when virtual cell is HOME
+  board.baseband.setVirtualCellMode('HOME');
+  board.esim.deleteProfile();
+  assert.match(board.baseband.executeAtCommand('AT+CREG?'), /\+CREG: 0,0/);
+  assert.match(board.baseband.executeAtCommand('AT+CSQ'), /\+CSQ: 99,99/);
+  assert.equal(board.baseband.getState().simulatedNetwork, true);
 });
