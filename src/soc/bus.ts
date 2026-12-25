@@ -14,15 +14,17 @@
  *   0x1000_4800 ~ 0x1000_4BFF : GPU2D 2D Blitter / Compositor (ONLINE)
  *   0x1000_4C00 ~ 0x1000_4FFF : Battery Fuel Gauge (ONLINE)
  *   0x1000_5000 ~ 0x1000_5FFF : UFS Block Storage (ONLINE)
- *   0x1000_6000 ~ 0x1000_6FFF : Be:Comm Baseband Modem (NOT_IMPLEMENTED -> BUS_FAULT)
- *   0x1000_7000 ~ 0x1000_7FFF : eSIM / NVRAM (NOT_IMPLEMENTED -> BUS_FAULT)
+ *   0x1000_6000 ~ 0x1000_6FFF : Be:Comm Baseband Modem (ONLINE, 3GPP TS 27.007 AT)
+ *   0x1000_7000 ~ 0x1000_7FFF : Be:Comm eSIM Secure Element / NVRAM (ONLINE)
  *   0x1000_8000 ~ 0x1000_8FFF : Wi-Fi / WLAN (NOT_IMPLEMENTED -> BUS_FAULT)
  *   0x1000_9000 ~ 0x1000_9FFF : Audio Controller (NOT_IMPLEMENTED -> BUS_FAULT)
  *   0x1000_A000 ~ 0x1000_AFFF : Sensor Hub (NOT_IMPLEMENTED -> BUS_FAULT)
  */
 
+import { BasebandModemDevice } from './baseband';
 import { BatteryDevice } from './battery';
 import { DisplayController } from './display';
+import { EsimSecureElement } from './esim';
 import { GicDevice } from './gic';
 import { GicV3Device } from './gicv3';
 import { Gpu2dDevice } from './gpu2d';
@@ -129,6 +131,8 @@ export class SystemBus {
   public readonly storage: UfsStorageDevice;
   public readonly virtioBlk: VirtioBlkDevice;
   public readonly virtioConsole: VirtioConsoleDevice;
+  public readonly baseband: BasebandModemDevice;
+  public readonly esim: EsimSecureElement;
 
   private readonly devices: Record<DeviceId, DeviceMeta>;
   private readonly trace: BusTraceEntry[] = [];
@@ -154,6 +158,8 @@ export class SystemBus {
     storage: UfsStorageDevice;
     virtioBlk: VirtioBlkDevice;
     virtioConsole: VirtioConsoleDevice;
+    baseband: BasebandModemDevice;
+    esim: EsimSecureElement;
     onFault?: (fault: BusFault) => void;
   }) {
     if (options.buffer) {
@@ -184,6 +190,8 @@ export class SystemBus {
     this.storage = options.storage;
     this.virtioBlk = options.virtioBlk;
     this.virtioConsole = options.virtioConsole;
+    this.baseband = options.baseband;
+    this.esim = options.esim;
     this.onFault = options.onFault;
 
     this.devices = {
@@ -417,36 +425,32 @@ export class SystemBus {
       baseband: {
         id: 'baseband',
         name: 'Baseband Modem',
-        subsystem: 'Be:Comm Cellular Radio & AT Bus',
+        subsystem: 'Be:Comm 3GPP TS 27.007 Radio & AT',
         base: BASEBAND_BASE,
         size: BASEBAND_SIZE,
-        state: 'NOT_IMPLEMENTED',
-        implemented: false,
+        state: 'ONLINE',
+        implemented: true,
         readCount: 0,
         writeCount: 0,
         faultCount: 0,
         lastAccessAddr: null,
         lastFaultMsg: null,
-        detail: 'No modem firmware / AT interface absent (No Service)',
-        unimplementedFaultCode: BusFaultCode.MODEM_OFFLINE,
-        unimplementedReason: 'Be:Comm Baseband hardware absent — AT/packet registers unmapped',
+        detail: 'BCM1 AT parser · eSIM-gated · GICv3 SPI 5 / IRQ 5',
       },
       esim: {
         id: 'esim',
         name: 'eSIM / NVRAM',
-        subsystem: 'Subscriber Identity (IMSI) Module',
+        subsystem: 'Be:Comm Secure Element (eUICC)',
         base: ESIM_BASE,
         size: ESIM_SIZE,
-        state: 'NOT_IMPLEMENTED',
-        implemented: false,
+        state: 'ONLINE',
+        implemented: true,
         readCount: 0,
         writeCount: 0,
         faultCount: 0,
         lastAccessAddr: null,
         lastFaultMsg: null,
-        detail: 'IMSI NVRAM controller not populated',
-        unimplementedFaultCode: BusFaultCode.HW_NO_SIM_IMSI,
-        unimplementedReason: 'eSIM/NVRAM module not installed — no IMSI data present',
+        detail: 'Factory-empty NVRAM · LPA/SM-DP+ provisioning (45005)',
       },
       wifi: {
         id: 'wifi',
@@ -557,6 +561,8 @@ export class SystemBus {
     this.storage.reset();
     this.virtioBlk.reset();
     this.virtioConsole.reset();
+    this.esim.reset(false); // Preserve non-volatile eUICC profile across power cycles
+    this.baseband.reset();
   }
 
   public getDeviceSnapshots(): DeviceSnapshot[] {
@@ -750,6 +756,18 @@ export class SystemBus {
       return 0xff;
     }
 
+    if (dev.id === 'baseband') {
+      dev.readCount += 1;
+      dev.lastAccessAddr = addr;
+      return this.baseband.read8(addr - BASEBAND_BASE);
+    }
+
+    if (dev.id === 'esim') {
+      dev.readCount += 1;
+      dev.lastAccessAddr = addr;
+      return this.esim.read8(addr - ESIM_BASE);
+    }
+
     const aligned = addr & ~3;
     const shift = (addr & 3) * 8;
     const word = this.read32(aligned, 'READ', recordTrace);
@@ -809,6 +827,20 @@ export class SystemBus {
       dev.writeCount += 1;
       dev.lastAccessAddr = addr;
       this.uart0.write32(0, byte);
+      return;
+    }
+
+    if (dev.id === 'baseband') {
+      dev.writeCount += 1;
+      dev.lastAccessAddr = addr;
+      this.baseband.write8(addr - BASEBAND_BASE, byte);
+      return;
+    }
+
+    if (dev.id === 'esim') {
+      dev.writeCount += 1;
+      dev.lastAccessAddr = addr;
+      this.esim.write8(addr - ESIM_BASE, byte);
       return;
     }
 
@@ -930,6 +962,12 @@ export class SystemBus {
         break;
       case 'virtio_console':
         value = this.virtioConsole.read32(offset) >>> 0;
+        break;
+      case 'baseband':
+        value = this.baseband.read32(offset) >>> 0;
+        break;
+      case 'esim':
+        value = this.esim.read32(offset) >>> 0;
         break;
     }
 
@@ -1075,6 +1113,12 @@ export class SystemBus {
         break;
       case 'virtio_console':
         this.virtioConsole.write32(offset, val, this.ramBytes, this.ramView);
+        break;
+      case 'baseband':
+        this.baseband.write32(offset, val);
+        break;
+      case 'esim':
+        this.esim.write32(offset, val);
         break;
     }
 

@@ -14,6 +14,8 @@ import { ARCH_SYSREG, COND, SYSREG, asm } from './isa';
 import {
   AUDIO_BASE,
   BASEBAND_BASE,
+  BASEBAND_ID_VALUE,
+  BASEBAND_REG,
   BATTERY_BASE,
   BATTERY_ID_VALUE,
   BATTERY_REG,
@@ -26,6 +28,8 @@ import {
   DISPLAY_ID_VALUE,
   DISP_REG,
   ESIM_BASE,
+  ESIM_ID_VALUE,
+  ESIM_REG,
   GICD_BASE,
   GICR_BASE,
   GICV3_REG,
@@ -230,17 +234,19 @@ export function buildSnowstromBootFirmware(): FirmwareImage {
   const sUfsErr = addString('[Err] Storage (0x10005000): Fail UFS1 ID or DMA mismatch\n');
   const sNl = addString('\n');
   const sProbeHdr = addString('--- Probing isolated / unimplemented peripherals ---\n');
-  const sBbOk = addString('[Ok] Baseband (0x10006000): Online\n');
-  const sBbErr = addString('[Fault] Baseband (0x10006000): BUS_FAULT / 0xFFFFFFFF (No Service)\n');
-  const sEsimOk = addString('[Ok] eSIM/NVRAM (0x10007000): Online\n');
-  const sEsimErr = addString('[Fault] eSIM/NVRAM (0x10007000): BUS_FAULT / 0xFFFFFFFF (No IMSI)\n');
+  const sEsimEmpty = addString('[Post] eSIM (0x10007000): Ok, ESIM NO_PROFILE (factory empty)\n');
+  const sEsimActive = addString('[Post] eSIM (0x10007000): Ok, ESIM profile active (NVRAM)\n');
+  const sEsimErr = addString('[Err] eSIM (0x10007000): Fail ESIM ID mismatch\n');
+  const sBbPrefix = addString('[Post] Baseband (0x10006000): Ok, BCM1 AT+CPIN? -> ');
+  const sBbErr = addString('[Err] Baseband (0x10006000): Fail BCM1 ID mismatch\n');
+  const sAtCpin = addString('AT+CPIN?\n');
   const sWifiOk = addString('[Ok] Wi-Fi/WLAN (0x10008000): Online\n');
   const sWifiErr = addString('[Fault] Wi-Fi/WLAN (0x10008000): BUS_FAULT / 0xFFFFFFFF (HW Absent)\n');
   const sAudioOk = addString('[Ok] Audio (0x10009000): Online\n');
   const sAudioErr = addString('[Fault] Audio (0x10009000): BUS_FAULT / 0xFFFFFFFF (HW Absent)\n');
   const sSensorOk = addString('[Ok] Sensor Hub (0x1000A000): Online\n');
   const sSensorErr = addString('[Fault] Sensor Hub (0x1000A000): BUS_FAULT / 0xFFFFFFFF (HW Absent)\n');
-  const sReady = addString('[Boot] POST complete -> WFI (IRQ1=Tmr IRQ2=UART IRQ3=Touch IRQ4=UFS IRQ6=VSync)\n> ');
+  const sReady = addString('[Boot] POST complete -> WFI (IRQ1=Tmr IRQ2=UART IRQ3=Touch IRQ4=UFS IRQ5=BB IRQ6=VSync)\n> ');
   const sTouchPrefix = addString('\n[IRQ3] Touch x=');
   const sTouchY = addString(' y=');
   const sTouchSt = addString(' st=');
@@ -757,7 +763,78 @@ export function buildSnowstromBootFirmware(): FirmwareImage {
   a.emit(asm.movz(1, UART_INT_RX, 0, 0));
   a.emit(asm.str(1, 19, UART0_REG.IMSC, 2));
 
-  // 13) Probe all 5 isolated / unimplemented peripherals
+  // 13) Be:Comm eSIM Secure Element POST (0x1000_7000)
+  a.label('post_esim');
+  a.emit(...asm.mov32(10, ESIM_BASE));
+  a.emit(asm.ldr(1, 10, ESIM_REG.ID, 2));
+  a.emit(...asm.mov32(2, ESIM_ID_VALUE));
+  a.emit(asm.cmpReg(1, 2, 0));
+  a.bCond(COND.NE, 'esim_fail');
+  a.emit(asm.ldr(1, 10, ESIM_REG.PROFILE_STATE, 2));
+  a.cbnz(1, 'esim_has_profile', 0);
+  a.emit(...asm.mov32(0, sEsimEmpty));
+  a.bl('uart_puts');
+  a.b('post_baseband');
+  a.label('esim_has_profile');
+  a.emit(...asm.mov32(0, sEsimActive));
+  a.bl('uart_puts');
+  a.b('post_baseband');
+  a.label('esim_fail');
+  a.emit(...asm.mov32(0, sEsimErr));
+  a.bl('uart_puts');
+
+  // 14) Be:Comm 3GPP Baseband Modem POST (0x1000_6000) — live AT+CPIN? over MMIO
+  a.label('post_baseband');
+  a.emit(...asm.mov32(10, BASEBAND_BASE));
+  a.emit(asm.ldr(1, 10, BASEBAND_REG.ID, 2));
+  a.emit(...asm.mov32(2, BASEBAND_ID_VALUE));
+  a.emit(asm.cmpReg(1, 2, 0));
+  a.bCond(COND.NE, 'bb_fail');
+  a.emit(...asm.mov32(0, sBbPrefix));
+  a.bl('uart_puts');
+  // Stream "AT+CPIN?\n" into Baseband TX_DATA
+  a.emit(...asm.mov32(11, sAtCpin));
+  a.label('bb_tx_loop');
+  a.emit(asm.ldrb(7, 11, 0));
+  a.cbz(7, 'bb_rx_init', 0);
+  a.emit(asm.str(7, 10, BASEBAND_REG.TX_DATA, 2));
+  a.emit(asm.addImm(11, 11, 1, 1, 0));
+  a.b('bb_tx_loop');
+  // Read back first non-empty response line straight from Baseband RX_DATA
+  a.label('bb_rx_init');
+  a.emit(asm.movz(12, 0, 0, 0)); // printedCount
+  a.label('bb_rx_loop');
+  a.emit(asm.ldr(13, 10, BASEBAND_REG.RX_LEN, 2));
+  a.cbz(13, 'bb_rx_done', 0);
+  a.emit(asm.ldr(7, 10, BASEBAND_REG.RX_DATA, 2));
+  a.emit(asm.cmpImm(7, 0x0d, 0)); // skip '\r'
+  a.bCond(COND.EQ, 'bb_rx_loop');
+  a.emit(asm.cmpImm(7, 0x0a, 0)); // handle '\n'
+  a.bCond(COND.NE, 'bb_rx_emit');
+  a.cbz(12, 'bb_rx_loop', 0); // skip leading '\n'
+  a.b('bb_rx_drain');
+  a.label('bb_rx_emit');
+  a.emit(asm.str(7, 19, UART0_REG.DR, 2));
+  a.emit(asm.addImm(12, 12, 1, 0, 0));
+  a.b('bb_rx_loop');
+  // Drain trailing response bytes ("OK" etc.) & clear pending IRQ reason
+  a.label('bb_rx_drain');
+  a.emit(asm.ldr(13, 10, BASEBAND_REG.RX_LEN, 2));
+  a.cbz(13, 'bb_rx_done', 0);
+  a.emit(asm.ldr(7, 10, BASEBAND_REG.RX_DATA, 2));
+  a.b('bb_rx_drain');
+  a.label('bb_rx_done');
+  a.emit(asm.movz(1, 7, 0, 0));
+  a.emit(asm.str(1, 10, BASEBAND_REG.INT_CLEAR, 2));
+  a.emit(...asm.mov32(0, sNl));
+  a.bl('uart_puts');
+  a.b('probe_isolated');
+  a.label('bb_fail');
+  a.emit(...asm.mov32(0, sBbErr));
+  a.bl('uart_puts');
+
+  // 15) Probe remaining 3 isolated / unimplemented peripherals
+  a.label('probe_isolated');
   a.emit(...asm.mov32(0, sProbeHdr));
   a.bl('uart_puts');
 
@@ -768,8 +845,6 @@ export function buildSnowstromBootFirmware(): FirmwareImage {
     errAddr: number;
     nextLabel: string;
   }> = [
-    { name: 'bb', addr: BASEBAND_BASE, okAddr: sBbOk, errAddr: sBbErr, nextLabel: 'probe_esim' },
-    { name: 'esim', addr: ESIM_BASE, okAddr: sEsimOk, errAddr: sEsimErr, nextLabel: 'probe_wifi' },
     { name: 'wifi', addr: WIFI_BASE, okAddr: sWifiOk, errAddr: sWifiErr, nextLabel: 'probe_audio' },
     { name: 'audio', addr: AUDIO_BASE, okAddr: sAudioOk, errAddr: sAudioErr, nextLabel: 'probe_sensor' },
     { name: 'sensor', addr: SENSOR_BASE, okAddr: sSensorOk, errAddr: sSensorErr, nextLabel: 'boot_done' },

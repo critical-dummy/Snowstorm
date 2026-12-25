@@ -3,10 +3,12 @@
  * Pure TypeScript — runs identically inside Web Worker or Node unit tests.
  */
 
+import { BasebandModemDevice, BasebandState } from './baseband';
 import { BatteryDevice, BatteryTelemetry } from './battery';
 import { SystemBus } from './bus';
 import { CpuCore, CpuSnapshot, ExclusiveMonitor } from './cpu';
 import { DisplayController, DisplayState } from './display';
+import { EsimNvramProfile, EsimSecureElement, EsimState } from './esim';
 import { FdtSummary, buildSnowBoardDtb, parseFdtSummary, parseLinuxArm64ImageHeader } from './fdt';
 import { FirmwareImage, buildSnowstromBootFirmware } from './firmware';
 import { GicDevice, GicState } from './gic';
@@ -84,6 +86,8 @@ export interface BoardSnapshot {
   watchdog: WatchdogState;
   battery: BatteryTelemetry;
   storage: StorageState;
+  baseband: BasebandState;
+  esim: EsimState;
   virtioBlkRequests: number;
   virtioConsoleTxBytes: number;
   uartStats: { txBytes: number; rxBytes: number; rxPending: number; enabled: boolean };
@@ -122,6 +126,8 @@ export class SnowBoardM1 {
   public readonly storage: UfsStorageDevice;
   public readonly virtioBlk: VirtioBlkDevice;
   public readonly virtioConsole: VirtioConsoleDevice;
+  public readonly esim: EsimSecureElement;
+  public readonly baseband: BasebandModemDevice;
   public readonly firmware: FirmwareImage;
   public readonly dtb: Uint8Array;
 
@@ -139,6 +145,9 @@ export class SnowBoardM1 {
     persistentStorage?: boolean;
     onStorageSectorWrite?: (lba: number, data: Uint8Array) => void;
     onStorageFlush?: () => void;
+    persistentEsim?: boolean;
+    onEsimSave?: (profile: EsimNvramProfile) => void;
+    onEsimClear?: () => void;
   }) {
     this.onUartChunk = options?.onUartChunk;
     this.onDisplayFlush = options?.onDisplayFlush;
@@ -210,6 +219,26 @@ export class SnowBoardM1 {
       else this.gicv3.clearSpi(SPI_INTID.VIRTIO_CONSOLE);
     });
 
+    this.esim = new EsimSecureElement({
+      persistentBacking: options?.persistentEsim,
+      onSaveProfile: options?.onEsimSave,
+      onClearProfile: options?.onEsimClear,
+    });
+
+    this.baseband = new BasebandModemDevice(this.esim, (asserted) => {
+      if (asserted) {
+        this.gic.raiseIrq(IRQ_ID.BASEBAND);
+        this.gicv3.raiseSpi(SPI_INTID.BASEBAND);
+      } else {
+        this.gic.clearIrq(IRQ_ID.BASEBAND);
+        this.gicv3.clearSpi(SPI_INTID.BASEBAND);
+      }
+    });
+
+    this.esim.setOnProfileChange(() => {
+      this.baseband.onEsimStateChanged();
+    });
+
     this.bus = new SystemBus({
       buffer: options?.buffer,
       pmic: this.pmic,
@@ -226,6 +255,8 @@ export class SnowBoardM1 {
       storage: this.storage,
       virtioBlk: this.virtioBlk,
       virtioConsole: this.virtioConsole,
+      baseband: this.baseband,
+      esim: this.esim,
     });
 
     this.exclusiveMonitor = new ExclusiveMonitor();
@@ -634,6 +665,8 @@ export class SnowBoardM1 {
       watchdog: this.wdt.getState(),
       battery: this.battery.getTelemetry(),
       storage: this.storage.getState(),
+      baseband: this.baseband.getState(),
+      esim: this.esim.getState(),
       virtioBlkRequests: this.virtioBlk.requestsProcessed,
       virtioConsoleTxBytes: this.virtioConsole.txBytes,
       uartStats: this.uart0.getStats(),

@@ -4,6 +4,10 @@ import { SnowBoardM1 } from './board';
 import {
   AUDIO_BASE,
   BASEBAND_BASE,
+  BASEBAND_CMD,
+  BASEBAND_ID_VALUE,
+  BASEBAND_INT,
+  BASEBAND_REG,
   BATTERY_BASE,
   BATTERY_ID_VALUE,
   BATTERY_REG,
@@ -18,6 +22,11 @@ import {
   DISP_REG,
   DTB_LOAD_ADDR,
   ESIM_BASE,
+  ESIM_CMD,
+  ESIM_ERR,
+  ESIM_ID_VALUE,
+  ESIM_PROFILE_STATE,
+  ESIM_REG,
   FDT_MAGIC,
   GICD_BASE,
   GICR_BASE,
@@ -191,13 +200,11 @@ test('UFS Block Storage performs 512B DMA sector write/read and persists across 
   assert.equal(board.bus.read32(UFS_DMA_RX_ADDR + 4), 0x00000042);
 });
 
-test('SystemBus strictly isolates all 5 unimplemented peripherals at 0x1000_6000..0x1000_A000', () => {
+test('SystemBus strictly isolates the 3 remaining unimplemented peripherals (Wi-Fi, Audio, Sensor Hub)', () => {
   const board = new SnowBoardM1();
   board.powerOn();
 
   const targets = [
-    { id: 'baseband', addr: BASEBAND_BASE, code: BusFaultCode.MODEM_OFFLINE },
-    { id: 'esim', addr: ESIM_BASE, code: BusFaultCode.HW_NO_SIM_IMSI },
     { id: 'wifi', addr: WIFI_BASE, code: BusFaultCode.DEV_NOT_IMPLEMENTED },
     { id: 'audio', addr: AUDIO_BASE, code: BusFaultCode.DEV_NOT_IMPLEMENTED },
     { id: 'sensor', addr: SENSOR_BASE, code: BusFaultCode.DEV_NOT_IMPLEMENTED },
@@ -294,14 +301,14 @@ test('BootROM POST verifies all 6 core blocks, isolates 5 unimplemented blocks, 
   assert.match(log, /\[Post\]\s+GPU2D.*Ok/);
   assert.match(log, /\[Post\]\s+Battery.*Ok/);
   assert.match(log, /\[Post\]\s+Storage.*Ok.*boot#1/);
-  assert.match(log, /\[Fault\]\s+Baseband\s+\(0x10006000\).*0xFFFFFFFF/);
-  assert.match(log, /\[Fault\]\s+eSIM\/NVRAM\s+\(0x10007000\).*0xFFFFFFFF/);
+  assert.match(log, /\[Post\]\s+eSIM \(0x10007000\): Ok, ESIM NO_PROFILE \(factory empty\)/);
+  assert.match(log, /\[Post\]\s+Baseband \(0x10006000\): Ok, BCM1 AT\+CPIN\? -> \+CME ERROR: SIM not inserted/);
   assert.match(log, /\[Fault\]\s+Wi-Fi\/WLAN\s+\(0x10008000\).*0xFFFFFFFF/);
   assert.match(log, /\[Fault\]\s+Audio\s+\(0x10009000\).*0xFFFFFFFF/);
   assert.match(log, /\[Fault\]\s+Sensor Hub\s+\(0x1000A000\).*0xFFFFFFFF/);
 
   const snap = board.getSnapshot();
-  assert.equal(snap.totalFaults, 5);
+  assert.equal(snap.totalFaults, 3);
   assert.equal(snap.display.enabled, true);
   assert.equal(snap.storage.writeSectors, 1);
   assert.equal(snap.storage.readSectors, 2);
@@ -914,7 +921,9 @@ test('DTB exposes 4 CPUs and 5 disabled chips; bootLinuxImage follows ARM64 Boot
   assert.equal(summary.valid, true);
   assert.equal(summary.magic, FDT_MAGIC);
   assert.equal(summary.cpuNodes.length, SMP_CORE_COUNT);
-  assert.equal(summary.disabledNodes.length, 5);
+  assert.equal(summary.disabledNodes.length, 3);
+  assert.ok(summary.nodes.includes('baseband@10006000'));
+  assert.ok(summary.nodes.includes('esim@10007000'));
   assert.ok(summary.nodes.includes('psci'));
   assert.ok(summary.nodes.includes('chosen'));
   assert.ok(summary.nodes.includes('cpu@3'));
@@ -1045,7 +1054,7 @@ test('GICv3 GICD/GICR, ICC_* sysregs, cross-core SGI IPI, and ARM Generic Timer 
   assert.ok(summary.nodes.includes('intc@8000000'));
   assert.ok(summary.nodes.includes('virtio_mmio@a000000'));
   assert.ok(summary.nodes.includes('virtio_mmio@a000200'));
-  assert.equal(summary.disabledNodes.length, 5);
+  assert.equal(summary.disabledNodes.length, 3);
 });
 
 test('EL2 hypervisor state configures HCR_EL2/VBAR_EL2/CNTHCTL_EL2 and drops cleanly to EL1h via ERET', () => {
@@ -1288,4 +1297,146 @@ test('Extended ARMv8-A instructions (ADR/ADRP, CSEL*, CLZ/RBIT/REV*, SBFM/UBFM/E
   assert.equal(disassemble(asm.dcZva(18)), 'DC ZVA, X18');
   assert.equal(disassemble(asm.icIallu()), 'IC IALLU');
   assert.equal(disassemble(asm.tlbiVmalle1()), 'TLBI');
+});
+
+test('eSIM Secure Element ships NO_PROFILE, validates LPA activation code, and persists across hard reset', () => {
+  let savedProfile: ReturnType<SnowBoardM1['esim']['getProfile']> = null;
+  let clearedCount = 0;
+
+  const board = new SnowBoardM1({
+    persistentEsim: true,
+    onEsimSave: (p) => {
+      savedProfile = p;
+    },
+    onEsimClear: () => {
+      clearedCount += 1;
+      savedProfile = null;
+    },
+  });
+  board.powerOn();
+
+  // Factory empty verification over MMIO
+  assert.equal(board.bus.read32(ESIM_BASE + ESIM_REG.ID), ESIM_ID_VALUE);
+  assert.equal(board.bus.read32(ESIM_BASE + ESIM_REG.PROFILE_STATE), ESIM_PROFILE_STATE.NO_PROFILE);
+  assert.equal(board.bus.read32(ESIM_BASE + ESIM_REG.ICCID_LEN), 0);
+  assert.equal(board.bus.read32(ESIM_BASE + ESIM_REG.IMSI_LEN), 0);
+
+  // Reject invalid activation code over MMIO
+  const bad = 'INVALID';
+  for (let i = 0; i < bad.length; i += 1) {
+    board.bus.write8(ESIM_BASE + ESIM_REG.ACT_CODE_DATA, bad.charCodeAt(i));
+  }
+  board.bus.write32(ESIM_BASE + ESIM_REG.CMD, ESIM_CMD.PROVISION);
+  assert.equal(board.bus.read32(ESIM_BASE + ESIM_REG.LAST_ERR), ESIM_ERR.INVALID_CODE);
+  assert.equal(board.bus.read32(ESIM_BASE + ESIM_REG.PROFILE_STATE), ESIM_PROFILE_STATE.NO_PROFILE);
+
+  // Provision valid Be:Comm LPA/SM-DP+ activation code over MMIO
+  const code = 'LPA:1$smdp.becomm.kr$ACT-2026-ALPHA';
+  for (let i = 0; i < code.length; i += 1) {
+    board.bus.write8(ESIM_BASE + ESIM_REG.ACT_CODE_DATA, code.charCodeAt(i));
+  }
+  board.bus.write32(ESIM_BASE + ESIM_REG.CMD, ESIM_CMD.PROVISION);
+  assert.equal(board.bus.read32(ESIM_BASE + ESIM_REG.LAST_ERR), ESIM_ERR.OK);
+  assert.equal(board.bus.read32(ESIM_BASE + ESIM_REG.PROFILE_STATE), ESIM_PROFILE_STATE.READY);
+  assert.equal(board.bus.read32(ESIM_BASE + ESIM_REG.MCC_MNC), 45005);
+  assert.ok(savedProfile !== null);
+
+  const readMmioCStr = (addr: number, maxLen: number): string => {
+    let out = '';
+    for (let i = 0; i < maxLen; i += 1) {
+      const ch = board.bus.read8(addr + i);
+      if (ch === 0) break;
+      out += String.fromCharCode(ch);
+    }
+    return out;
+  };
+  const iccid = readMmioCStr(ESIM_BASE + ESIM_REG.ICCID_BUF, 32);
+  const imsi = readMmioCStr(ESIM_BASE + ESIM_REG.IMSI_BUF, 32);
+  const carrier = readMmioCStr(ESIM_BASE + ESIM_REG.CARRIER_BUF, 32);
+  assert.match(iccid, /^898205\d{14}$/);
+  assert.match(imsi, /^45005\d{10}$/);
+  assert.equal(carrier, 'Be:Comm');
+
+  // Survives hardReset (non-volatile eUICC NVRAM)
+  board.hardReset(true);
+  assert.equal(board.bus.read32(ESIM_BASE + ESIM_REG.PROFILE_STATE), ESIM_PROFILE_STATE.READY);
+  assert.equal(readMmioCStr(ESIM_BASE + ESIM_REG.ICCID_BUF, 32), iccid);
+  assert.equal(readMmioCStr(ESIM_BASE + ESIM_REG.IMSI_BUF, 32), imsi);
+
+  // Explicit DELETE_PROFILE wipes NVRAM back to NO_PROFILE
+  board.bus.write32(ESIM_BASE + ESIM_REG.CMD, ESIM_CMD.DELETE_PROFILE);
+  assert.equal(clearedCount, 1);
+  assert.equal(board.bus.read32(ESIM_BASE + ESIM_REG.PROFILE_STATE), ESIM_PROFILE_STATE.NO_PROFILE);
+  assert.equal(board.bus.read32(ESIM_BASE + ESIM_REG.ICCID_LEN), 0);
+});
+
+test('Baseband 3GPP AT modem strictly gates registration on eSIM and raises GICv3 SPI 37 IRQs', () => {
+  const board = new SnowBoardM1();
+  board.powerOn();
+  board.gicv3.writeGicd32(GICV3_REG.GICD_CTLR, 2);
+  // Enable SPI 37 (bit 5 in GICD_ISENABLER1 @ +0x104)
+  board.gicv3.writeGicd32(GICV3_REG.GICD_ISENABLER0 + 4, 1 << (SPI_INTID.BASEBAND - 32));
+  board.gicv3.writeIccReg('ICC_IGRPEN1_EL1', 0, 1n);
+
+  assert.equal(board.bus.read32(BASEBAND_BASE + BASEBAND_REG.ID), BASEBAND_ID_VALUE);
+
+  const sendAt = (cmd: string): string => {
+    board.bus.write32(BASEBAND_BASE + BASEBAND_REG.CMD, BASEBAND_CMD.CLEAR_RX);
+    for (let i = 0; i < cmd.length; i += 1) {
+      board.bus.write8(BASEBAND_BASE + BASEBAND_REG.TX_BUF + i, cmd.charCodeAt(i));
+    }
+    board.bus.write32(BASEBAND_BASE + BASEBAND_REG.TX_LEN, cmd.length);
+    board.bus.write32(BASEBAND_BASE + BASEBAND_REG.CMD, BASEBAND_CMD.SEND_AT);
+    let resp = '';
+    while (board.bus.read32(BASEBAND_BASE + BASEBAND_REG.RX_LEN) > 0) {
+      resp += String.fromCharCode(board.bus.read8(BASEBAND_BASE + BASEBAND_REG.RX_DATA));
+    }
+    return resp;
+  };
+
+  // Before eSIM provisioning: AT works, SIM queries fail cleanly, unregistered, CSQ 99,99
+  assert.match(sendAt('AT'), /OK/);
+  assert.match(sendAt('AT+CPIN?'), /\+CME ERROR: SIM not inserted/);
+  assert.match(sendAt('AT+CIMI'), /\+CME ERROR: SIM not inserted/);
+  assert.match(sendAt('AT+CCID'), /\+CME ERROR: SIM not inserted/);
+  assert.match(sendAt('AT+COPS?'), /\+COPS: 0\r?\n/);
+  assert.match(sendAt('AT+CSQ'), /\+CSQ: 99,99/);
+  assert.equal(board.bus.read32(BASEBAND_BASE + BASEBAND_REG.REG_STATE), 0);
+
+  // Provision Be:Comm eSIM -> modem registers & raises NET_STATE_CHANGED IRQ on GICv3 SPI 37
+  const prov = board.esim.provisionWithCode('LPA:1$smdp.becomm.kr$TEST-SIM-001');
+  assert.equal(prov.ok, true);
+  assert.ok(prov.profile !== null);
+  assert.ok((board.bus.read32(BASEBAND_BASE + BASEBAND_REG.INT_STATUS) & BASEBAND_INT.NET_STATE_CHANGED) !== 0);
+  assert.equal(board.gicv3.hasPendingIrq(0), true);
+  assert.equal(board.gicv3.acknowledgeIrq(0), SPI_INTID.BASEBAND);
+  board.gicv3.endOfInterrupt(0, SPI_INTID.BASEBAND);
+  board.bus.write32(BASEBAND_BASE + BASEBAND_REG.INT_CLEAR, 0x7);
+
+  // After eSIM provisioning: real IMSI/ICCID, Be:Comm operator, live CSQ
+  assert.match(sendAt('AT+CPIN?'), /\+CPIN: READY/);
+  assert.ok(sendAt('AT+CIMI').includes(prov.profile.imsi));
+  assert.ok(sendAt('AT+CCID').includes(prov.profile.iccid));
+  assert.match(sendAt('AT+COPS?'), /\+COPS: 0,0,"Be:Comm",7/);
+  assert.match(sendAt('AT+CREG?'), /\+CREG: 0,1/);
+  assert.match(sendAt('AT+CSQ'), /\+CSQ: 24,0/);
+
+  // Inbound SMS raises SMS_RECEIVED IRQ & AT+CMGR reads message body
+  board.baseband.receiveSms('Be:Comm', 'Welcome to Be:Comm 5G');
+  assert.ok((board.bus.read32(BASEBAND_BASE + BASEBAND_REG.INT_STATUS) & BASEBAND_INT.SMS_RECEIVED) !== 0);
+  assert.equal(board.bus.read32(BASEBAND_BASE + BASEBAND_REG.SMS_COUNT), 1);
+  assert.match(sendAt('AT+CMGR=1'), /Welcome to Be:Comm 5G/);
+  assert.equal(board.bus.read32(BASEBAND_BASE + BASEBAND_REG.SMS_COUNT), 0);
+
+  // Signal change updates live CSQ and raises NET_STATE_CHANGED
+  board.bus.write32(BASEBAND_BASE + BASEBAND_REG.INT_CLEAR, 0x7);
+  board.baseband.setSignalStrength(18, 2);
+  assert.ok((board.bus.read32(BASEBAND_BASE + BASEBAND_REG.INT_STATUS) & BASEBAND_INT.NET_STATE_CHANGED) !== 0);
+  assert.match(sendAt('AT+CSQ'), /\+CSQ: 18,2/);
+
+  // Deleting eSIM profile immediately drops registration back to No Service
+  board.esim.deleteProfile();
+  assert.equal(board.bus.read32(BASEBAND_BASE + BASEBAND_REG.REG_STATE), 0);
+  assert.match(sendAt('AT+CPIN?'), /\+CME ERROR: SIM not inserted/);
+  assert.match(sendAt('AT+CSQ'), /\+CSQ: 99,99/);
 });

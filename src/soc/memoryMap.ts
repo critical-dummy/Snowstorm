@@ -96,12 +96,14 @@ export const BATTERY_SIZE = 0x0000_0400; // 0x1000_4C00 ~ 0x1000_4FFF
 export const STORAGE_BASE = 0x1000_5000;
 export const STORAGE_SIZE = 0x0000_1000; // 0x1000_5000 ~ 0x1000_5FFF
 
-// Unimplemented hardware blocks (strict hardware isolation -> BUS_FAULT / 0xFFFFFFFF)
+// Be:Comm Telephony Subsystem (ONLINE)
 export const BASEBAND_BASE = 0x1000_6000;
 export const BASEBAND_SIZE = 0x0000_1000; // 0x1000_6000 ~ 0x1000_6FFF
 
 export const ESIM_BASE = 0x1000_7000;
 export const ESIM_SIZE = 0x0000_1000; // 0x1000_7000 ~ 0x1000_7FFF
+
+// Unimplemented hardware blocks (strict hardware isolation -> BUS_FAULT / 0xFFFFFFFF)
 
 export const WIFI_BASE = 0x1000_8000;
 export const WIFI_SIZE = 0x0000_1000; // 0x1000_8000 ~ 0x1000_8FFF
@@ -178,6 +180,7 @@ export const SPI_INTID = {
   TOUCH: 34, // SPI 2
   STORAGE: 35, // SPI 3
   VSYNC: 36, // SPI 4
+  BASEBAND: 37, // SPI 5
   VIRTIO_BLK: 48, // SPI 16
   VIRTIO_CONSOLE: 49, // SPI 17
 } as const;
@@ -434,6 +437,109 @@ export const STORAGE_CMD = {
 export const STORAGE_SECTOR_SIZE = 512;
 export const STORAGE_SECTOR_COUNT = 2048; // 1 MiB virtual UFS volume
 
+// Be:Comm 3GPP Baseband Modem Register Offsets (0x1000_6000)
+export const BASEBAND_REG = {
+  ID: 0x00, // R: 0x42434D31 ("BCM1")
+  CTRL: 0x04, // R/W: bit0=ENABLE, bit1=IRQ_ENABLE, bit2=URC_ENABLE
+  STATUS: 0x08, // R: bit0=ONLINE, bit1=SIM_READY, bit2=REGISTERED, bit3=RX_READY, bit4=BUSY
+  CMD: 0x0c, // W: 1=SEND_AT, 2=CLEAR_RX, 3=CLEAR_TX, 4=RESET_MODEM, 5=POLL_NETWORK
+  TX_LEN: 0x10, // R/W: bytes currently in TX command buffer
+  TX_DATA: 0x14, // W: push 1 ASCII byte into TX buffer ('\n' or '\r' auto-executes)
+  RX_LEN: 0x18, // R: unread bytes in RX response FIFO
+  RX_DATA: 0x1c, // R: pop 1 ASCII byte from RX response FIFO
+  REG_STATE: 0x20, // R: 3GPP registration state (0=unreg, 1=home, 2=searching, 3=denied)
+  SIGNAL_RSSI: 0x24, // R: CSQ RSSI (0..31, or 99=unknown)
+  SIGNAL_BER: 0x28, // R: CSQ BER (0..7, or 99=unknown)
+  INT_STATUS: 0x2c, // R: bit0=AT_RESP_READY, bit1=SMS_RECEIVED, bit2=NET_STATE_CHANGED
+  INT_CLEAR: 0x30, // W: write-1-to-clear interrupt status bits
+  SMS_COUNT: 0x34, // R: unread SMS message count
+  CMD_COUNT: 0x38, // R: total AT commands processed
+  TX_BUF: 0x80, // R/W: 128-byte ASCII AT command staging buffer (0x80..0xFF)
+  RX_BUF: 0x100, // R: 512-byte ASCII RX response window (0x100..0x2FF)
+} as const;
+
+export const BASEBAND_TX_BUF_SIZE = 128;
+export const BASEBAND_RX_BUF_SIZE = 512;
+
+export const BASEBAND_CTRL = {
+  ENABLE: 1 << 0,
+  IRQ_ENABLE: 1 << 1,
+  URC_ENABLE: 1 << 2,
+} as const;
+
+export const BASEBAND_STATUS = {
+  ONLINE: 1 << 0,
+  SIM_READY: 1 << 1,
+  REGISTERED: 1 << 2,
+  RX_READY: 1 << 3,
+  BUSY: 1 << 4,
+} as const;
+
+export const BASEBAND_CMD = {
+  SEND_AT: 1,
+  CLEAR_RX: 2,
+  CLEAR_TX: 3,
+  RESET_MODEM: 4,
+  POLL_NETWORK: 5,
+} as const;
+
+export const BASEBAND_INT = {
+  AT_RESP_READY: 1 << 0,
+  SMS_RECEIVED: 1 << 1,
+  NET_STATE_CHANGED: 1 << 2,
+} as const;
+
+// Be:Comm eSIM Secure Element / NVRAM Register Offsets (0x1000_7000)
+export const ESIM_REG = {
+  ID: 0x00, // R: 0x4553494D ("ESIM")
+  STATUS: 0x04, // R: bit0=PRESENT, bit1=PROFILE_ACTIVE, bit2=BUSY, bit3=ERROR, bit4=PERSISTENT_NVRAM
+  PROFILE_STATE: 0x08, // R: 0=NO_PROFILE, 1=READY, 2=LOCKED, 3=ERROR
+  ACT_CODE_LEN: 0x0c, // R/W: bytes written to activation code buffer
+  CMD: 0x10, // W: 1=PROVISION (LPA/SM-DP+), 2=DELETE_PROFILE, 3=QUERY_STATE
+  LAST_ERR: 0x14, // R: 0=OK, 1=INVALID_CODE, 2=NO_PROFILE, 3=INVALID_CMD, 4=BUF_OVERFLOW
+  ICCID_LEN: 0x18, // R: ASCII byte length of active ICCID (0 if empty)
+  IMSI_LEN: 0x1c, // R: ASCII byte length of active IMSI (0 if empty)
+  MCC_MNC: 0x20, // R: numeric PLMN code (45005 for Be:Comm, 0 if empty)
+  WRITE_COUNT: 0x24, // R: cumulative NVRAM write count
+  ACT_CODE_DATA: 0x28, // W: stream write 1 ASCII byte into activation code buffer
+  ACT_CODE_BUF: 0x40, // R/W: 64-byte ASCII activation code staging buffer (0x40..0x7F)
+  ICCID_BUF: 0x80, // R: 32-byte ASCII ICCID string buffer (0x80..0x9F)
+  IMSI_BUF: 0xa0, // R: 32-byte ASCII IMSI string buffer (0xA0..0xBF)
+  CARRIER_BUF: 0xc0, // R: 32-byte ASCII carrier name buffer (0xC0..0xDF)
+} as const;
+
+export const ESIM_ACT_BUF_SIZE = 64;
+export const ESIM_STR_BUF_SIZE = 32;
+
+export const ESIM_STATUS = {
+  PRESENT: 1 << 0,
+  PROFILE_ACTIVE: 1 << 1,
+  BUSY: 1 << 2,
+  ERROR: 1 << 3,
+  PERSISTENT_NVRAM: 1 << 4,
+} as const;
+
+export const ESIM_PROFILE_STATE = {
+  NO_PROFILE: 0,
+  READY: 1,
+  LOCKED: 2,
+  ERROR: 3,
+} as const;
+
+export const ESIM_CMD = {
+  PROVISION: 1,
+  DELETE_PROFILE: 2,
+  QUERY_STATE: 3,
+} as const;
+
+export const ESIM_ERR = {
+  OK: 0,
+  INVALID_CODE: 1,
+  NO_PROFILE: 2,
+  INVALID_CMD: 3,
+  BUF_OVERFLOW: 4,
+} as const;
+
 export type DeviceId =
   | 'ram'
   | 'pmic'
@@ -522,6 +628,8 @@ export const WDT_ID_VALUE = 0x57445431; // "WDT1"
 export const GPU2D_ID_VALUE = 0x47324431; // "G2D1"
 export const BATTERY_ID_VALUE = 0x42415431; // "BAT1"
 export const STORAGE_ID_VALUE = 0x55465331; // "UFS1"
+export const BASEBAND_ID_VALUE = 0x42434d31; // "BCM1"
+export const ESIM_ID_VALUE = 0x4553494d; // "ESIM"
 export const PMIC_RESET_MAGIC = 0x52535431; // "RST1"
 export const BUS_FAULT_RETURN_32 = 0xffffffff;
 

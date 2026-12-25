@@ -79,19 +79,19 @@
 
 ---
 
-## Phase 4 — Be:Comm 통신 스택 (Baseband `0x1000_6000` & eSIM `0x1000_7000`)
+## Phase 4 — Be:Comm 통신 스택 (Baseband `0x1000_6000` & eSIM `0x1000_7000`) (완료 ✅)
 **목표:** 가짜 "안테나 4칸" 없이, 실제 프로파일과 AT 핸드셰이크 결과로만 서비스 상태가 바뀌는 통신 계층 구현.
 
-1. **eSIM / NVRAM 컨트롤러 (`0x1000_7000`)**
-   - UFS의 보호 파티션(또는 별도 IndexedDB 키)과 연결.
-   - `ICCID`, `IMSI`, `PLMN`(예: Be:Comm 가상 코드), 프로파일 활성 비트 관리.
-   - **비어 있으면** 실제 `NO_SIM` 상태 반환.
-2. **Be:Comm Baseband Modem (`0x1000_6000`)**
-   - `3GPP TS 27.007` 기반 AT 명령 파이프 (`AT`, `AT+CPIN?`, `AT+CIMI`, `AT+CCID`, `AT+COPS`, `AT+CREG?`, `AT+CSQ`).
-   - eSIM 프로파일이 활성화되고 모뎀 전원이 켜졌을 때만 `REGISTERED` 상태로 전이; 미충족 시 `No Service`.
-   - `IRQ 5`로 URC(비동기 망 상태 변화, 문자/호출 수신) 통지.
+1. **eSIM Secure Element / NVRAM 컨트롤러 (`0x1000_7000`)**
+   - [x] IndexedDB v2 `nvram` 스토어 연동으로 전원 재투입/하드 리셋 후에도 프로파일 유지.
+   - [x] 초기 출하 상태는 `NO_PROFILE`로 비어 있음.
+   - [x] LPA/SM-DP+ 활성화 코드 검증 후 고유 `ICCID`(`898205...`)와 `IMSI`(`45005...`, Be:Comm) 저장 및 삭제 지원.
+2. **Be:Comm 3GPP TS 27.007 Baseband Modem (`0x1000_6000`)**
+   - [x] `AT`, `AT+CPIN?`, `AT+CIMI`, `AT+CCID`, `AT+COPS?`, `AT+CREG?`/`CGREG?`/`CEREG?`, `AT+CSQ`, SMS(`AT+CMGL`/`CMGR`/`CMGD`) 실제 파서 구현.
+   - [x] eSIM 비어 있으면 `+CME ERROR: SIM not inserted` / `+COPS: 0` / `+CSQ: 99,99`, 프로비저닝 시 `+CPIN: READY` / `+COPS: 0,0,"Be:Comm",7` / 실시간 RSSI·BER 반환.
+   - [x] AT 응답·SMS 도착·망 상태 변경 시 GICv3 `SPI 37`(`SPI 5`) 및 레거시 `IRQ 5` 어서트.
 3. **완료 기준**
-   - 프로파일 없음 → `No Service` / 프로파일 설치·활성화 → `AT+CIMI` 정상 응답 & 망 등록 성공 시나리오 테스트 통과.
+   - [x] BootROM POST에서 `NO_PROFILE` & `+CME ERROR: SIM not inserted` 실측 출력, `Wi-Fi`/`Audio`/`Sensor Hub` `BUS_FAULT` 격리 유지, 단위 테스트 22/22 통과 (`>>> 0` 부호 버그 수정 반영).
 
 ---
 

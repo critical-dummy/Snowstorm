@@ -226,5 +226,25 @@
 - `MRS`=`0xD530_0000`(op0=2)/`0xD538_0000`(op0=3), `MSR`=`0xD510_0000`/`0xD518_0000`. `(insn >>> 5) & 0x7fff`에서 `op0[0]`이 비트 14에 위치하므로 레거시 `SYSREG`(1..18)와 실제 ARMv8-A `ARCH_SYSREG`(≥ `0x4000`)는 겹치지 않는다.
 - **CSEL/CSINC/CSINV/CSNEG 디코드 마스크 교훈**: `0x1fe0_0c00`을 쓰면 비트 10(`op2[0]`)까지 `0`으로 강제해 `CSINC`/`CSNEG`가 조용히 미매칭되어 `0n`이 남았다. **`0x3fe0_0800`**으로 고쳐 비트 29(`S=0`)와 비트 11(`op2[1]=0`)만 고정하고 비트 10(`op2[0]`)은 자유롭게 열어야 정상이다. (진짜 1비트 때문에 한참 멍때릴 뻔했네. 역시 단위 테스트가 살렸다.)
 - **정직한 남은 격차 (외부 30MB급 미수정 Linux/AOSP 실바이너리 기준)**:
-  - 아직 미구현된 잔여 ARMv8-A SIMD/Crypto/SVE/LSE/Atomic 세부 변종 전체 매트릭스, EL2 Stage-2 MMU 및 완전한 하드웨어 캐시/TLB 유지보수 시맨틱, virtio-net/GPU/PCIe, 그리고 **실제 외부 30MB급 상용 Linux/AOSP 커널 바이너리를 올려 끝까지 실행해 본 실측 검증**은 아직 남아 있다. (미구현 5칩 `Baseband`/`eSIM`/`Wi-Fi`/`Audio`/`Sensor Hub`는 여전히 DTB `status = "disabled"` + `BUS_FAULT` 격리 유지.)
+  - 아직 미구현된 잔여 ARMv8-A SIMD/Crypto/SVE/LSE/Atomic 세부 변종 전체 매트릭스, EL2 Stage-2 MMU 및 완전한 하드웨어 캐시/TLB 유지보수 시맨틱, virtio-net/GPU/PCIe, 그리고 **실제 외부 30MB급 상용 Linux/AOSP 커널 바이너리를 올려 끝까지 실행해 본 실측 검증**은 아직 남아 있다. (미구현 3칩 `Wi-Fi`/`Audio`/`Sensor Hub`는 여전히 DTB `status = "disabled"` + `BUS_FAULT` 격리 유지.)
+
+---
+
+## 9. Be:Comm 전용 통신 하드웨어 2종 (eSIM `0x1000_7000` & 3GPP Baseband `0x1000_6000`)
+
+### 9.1 eSIM Secure Element (`0x1000_7000`, `ID=0x4553494D`)
+- **초기 출하 상태**: `NO_PROFILE` (`PROFILE_STATE=0`, `ICCID_LEN=0`, `IMSI_LEN=0`).
+- **LPA / SM-DP+ 프로비저닝**: `ACT_CODE_DATA`(`0x28`)/`ACT_CODE_BUF`(`0x40..0x7F`)에 `LPA:1$smdp.becomm...` 또는 `BECOMM-...` 코드를 적재 후 `CMD=1` 실행 → 유효성 검사 실패 시 `LAST_ERR=1` 반환, 성공 시 결정론적 **20자리 Luhn 검증 `ICCID`(`898205...`)**와 **15자리 `IMSI`(`45005...`, Be:Comm 가상 PLMN)**를 생성해 `nvram` 스토어에 기록.
+- **비휘발성 NVRAM**: `indexedDbStorage.ts`를 `DB_VERSION = 2`로 올려 기존 `sectors` 스토어를 건드리지 않고 `nvram` 스토어를 추가. 하드 리셋(`hardReset`)이나 전원 재투입 시 `esim.reset(false)`로 프로파일을 유지하고, `CMD=2`(`DELETE_PROFILE`)일 때만 지워 `NO_PROFILE`로 돌아간다.
+
+### 9.2 3GPP TS 27.007 Baseband Modem (`0x1000_6000`, `ID=0x42434D31`)
+- **실시간 eSIM 의존성**: eSIM이 비어 있으면 `AT+CPIN?`, `AT+CIMI`, `AT+CCID`, `AT+CMGL`/`CMGR`는 모두 `+CME ERROR: SIM not inserted`, `AT+COPS?`는 `+COPS: 0`, `AT+CSQ`는 `+CSQ: 99,99`를 반환.
+- **프로파일 활성 시**: `+CPIN: READY`, eSIM의 실제 `IMSI`/`ICCID`, `+COPS: 0,0,"Be:Comm",7`, `+CREG: 0,1`, 실시간 `RSSI/BER` 반환.
+- **하드웨어 인터럽트**: AT 응답 수신(`AT_RESP_READY`), SMS 수신(`SMS_RECEIVED`, `+CMTI: "SM",idx`), 망/신호 변화(`NET_STATE_CHANGED`, `+CREG: stat`) 시 **GICv3 `SPI 37` (`SPI 5`) 및 레거시 `IRQ 5`**를 동시에 어서트한다.
+- **버스 바이트 단위 주의**: `SystemBus.read8`/`write8`이 `baseband`/`esim`을 직접 위임해야 `TX_DATA`(`0x14`), `RX_DATA`(`0x1C`), 문자열 버퍼의 바이트 단위 스트리밍이 안 깨진다.
+
+### 9.3 또 잡은 JS 비트 연산 함정 (반성 노트)
+- `(h1 ^ h2) % 100_000`을 썼더니 JS의 비트 XOR가 **부호 있는 32비트 정수**를 뱉어서 IMSI가 `'4500587915-43668'`로 나왔다ㅋㅋ 5.2절에 내가 직접 `>>> 0` 쓰라고 적어놓고 또 당했네. `((h1 ^ h2) >>> 0) % 100_000`으로 바로 수정했다.
+- **여전히 미구현인 3칩**: `Wi-Fi (0x1000_8000)`, `Audio (0x1000_9000)`, `Sensor Hub (0x1000_A000)`는 DTB `status = "disabled"` 및 `BUS_FAULT / 0xFFFFFFFF` 격리 유지.
+
 

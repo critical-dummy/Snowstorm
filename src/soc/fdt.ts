@@ -312,6 +312,8 @@ export function buildSnowBoardDtb(
     { name: 'gpu2d@10004800', compat: 'snowboard,gpu2d-v1', addr: GPU2D_BASE, size: GPU2D_SIZE, irq: null },
     { name: 'battery@10004c00', compat: 'snowboard,battery-v1', addr: BATTERY_BASE, size: BATTERY_SIZE, irq: null },
     { name: 'ufs@10005000', compat: 'snowboard,ufs-v1', addr: STORAGE_BASE, size: STORAGE_SIZE, irq: IRQ_ID.STORAGE },
+    { name: 'baseband@10006000', compat: 'becomm,baseband-v1', addr: BASEBAND_BASE, size: BASEBAND_SIZE, irq: IRQ_ID.BASEBAND },
+    { name: 'esim@10007000', compat: 'becomm,esim-v1', addr: ESIM_BASE, size: ESIM_SIZE, irq: null },
   ];
   for (const p of onlinePeriphs) {
     b.beginNode(p.name);
@@ -326,8 +328,6 @@ export function buildSnowBoardDtb(
 
   // Explicitly unpopulated / unimplemented chips — status = "disabled" (never faked!)
   const disabledPeriphs = [
-    { name: 'baseband@10006000', compat: 'becomm,baseband-v1', addr: BASEBAND_BASE, size: BASEBAND_SIZE },
-    { name: 'esim@10007000', compat: 'becomm,esim-v1', addr: ESIM_BASE, size: ESIM_SIZE },
     { name: 'wifi@10008000', compat: 'snowboard,wifi-v1', addr: WIFI_BASE, size: WIFI_SIZE },
     { name: 'audio@10009000', compat: 'snowboard,audio-v1', addr: AUDIO_BASE, size: AUDIO_SIZE },
     { name: 'sensor@1000a000', compat: 'snowboard,sensor-hub-v1', addr: SENSOR_BASE, size: SENSOR_SIZE },

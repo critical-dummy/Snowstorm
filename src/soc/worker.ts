@@ -82,17 +82,26 @@ function hydrateStorageAsync(target: SnowBoardM1): void {
     idbStore = new UfsIndexedDbStore();
   }
   const store = idbStore;
-  void store.loadAllSectors().then(({ available, sectors }) => {
-    if (!available) return;
-    for (const sec of sectors) {
-      target.storage.hydrateSector(sec.lba, sec.data);
+  void Promise.all([store.loadAllSectors(), store.loadEsimProfile()]).then(([ufs, esim]) => {
+    if (ufs.available) {
+      for (const sec of ufs.sectors) {
+        target.storage.hydrateSector(sec.lba, sec.data);
+      }
+      target.storage.setPersistenceHooks({
+        persistentBacking: true,
+        onSectorWrite: (lba, data) => {
+          store.putSector(lba, data);
+        },
+      });
     }
-    target.storage.setPersistenceHooks({
-      persistentBacking: true,
-      onSectorWrite: (lba, data) => {
-        store.putSector(lba, data);
-      },
-    });
+    if (esim.available) {
+      target.esim.hydrateProfile(esim.profile);
+      target.esim.setPersistenceHooks({
+        persistentBacking: true,
+        onSaveProfile: (profile) => store.saveEsimProfile(profile),
+        onClearProfile: () => store.clearEsimProfile(),
+      });
+    }
     emitSnapshot(true);
   });
 }
