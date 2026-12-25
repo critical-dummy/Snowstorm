@@ -149,8 +149,8 @@ export class SnowBoardM1 {
     onUartChunk?: (chunk: string) => void;
     onDisplayFlush?: (state: DisplayState, pixels: Uint8ClampedArray) => void;
     persistentStorage?: boolean;
-    onStorageSectorWrite?: (lba: number, data: Uint8Array) => void;
-    onStorageFlush?: () => void;
+    onStorageSectorWrite?: (lba: number, data: Uint8Array) => void | Promise<void>;
+    onStorageFlush?: () => void | Promise<void>;
     persistentEsim?: boolean;
     onEsimSave?: (profile: EsimNvramProfile) => void | Promise<void>;
     onEsimClear?: () => void | Promise<void>;

@@ -12,6 +12,16 @@ import type { EsimLoadResult } from './indexedDbStorage';
 
 export type StorageHydrationStatus = 'idle' | 'hydrating' | 'persistent' | 'volatile' | 'degraded';
 
+/** Returns true for worker commands whose observable state depends on IndexedDB hydration. */
+export function shouldHydrateForCommand(cmd: { type: string }): boolean {
+  return (
+    cmd.type === 'POWER_ON' ||
+    cmd.type === 'STEP' ||
+    cmd.type === 'HARD_RESET' ||
+    cmd.type === 'PROBE'
+  );
+}
+
 export interface StorageHydrationState {
   status: StorageHydrationStatus;
   ufsPersistent: boolean;
@@ -88,11 +98,7 @@ export class BoardHydrationController {
           }
           target.storage.setPersistenceHooks({
             persistentBacking: true,
-            onSectorWrite: (lba, data) => {
-              void this.store.putSector(lba, data).catch(() => {
-                // UFS sector write errors stay non-fatal to CPU execution
-              });
-            },
+            onSectorWrite: (lba, data) => this.store.putSector(lba, data),
           });
         } else if (ufs.reason) {
           reasons.push(`UFS: ${ufs.reason}`);

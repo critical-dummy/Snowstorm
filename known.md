@@ -261,4 +261,11 @@
 ### 10.2 Be:Comm 가상 시뮬레이션의 정직한 경계
 - 본 구현은 **SGP.22-inspired local provisioning simulation** 및 **TS 27.007-inspired AT command subset**이다.
 - 실제 SM-DP+, ES9+ TLS 통신, eUICC 암호화 인증(SCP03/ECDSA), 무선 RF 물리 계층, 외부 인터넷/통신망 연결은 지원하지 않는다.
-- 또한 현재 컨테이너 환경에서는 **실제 브라우저 IndexedDB 리로드 영속성 자동화**와 **원격 GitHub Actions CI 실행**은 아직 직접 검증되지 않았다.
+- 또한 현재 컨테이너 환경에서는 **실제 브라우저 eSIM 프로비저닝 UI 리로드 자동화**와 **원격 GitHub Actions CI 실행**은 아직 직접 검증되지 않았다(단, UFS 섹터의 실제 브라우저 IndexedDB 리로드 영속성은 `boot#1` → `boot#2`로 실측 확인 완료).
+
+### 10.3 후속 리뷰(`ebe840b`) 반영 메모
+- **CI 락파일 블로커 (`package-lock.json`)**: `package.json`의 루트 `"esbuild": "^0.25.0"`이 `vite@8.4.6`/`tsx@4` 요구 범위(`^0.28.0`)와 충돌하고 있었고, `package-lock.json` 자체가 없어 GitHub Actions `setup-node@v4` 캐시 단계에서 실패했다. `"esbuild": "^0.28.0"`으로 정렬한 뒤 `npm install --package-lock-only`로 `package-lock.json`을 생성해 `npm ci --dry-run` 통과를 확인했다.
+- **`PROBE READ` 하이드레이션 게이트**: `shouldHydrateForCommand()`(`src/soc/hydration.ts`)를 도입해 `worker.ts`가 `PROBE`의 `READ`/`WRITE` 모두 hydration 완료 이후 실행하도록 통일했다.
+- **UFS 영속화 오류 관측성**: `hydration.ts`의 빈 `.catch(() => {})`를 제거하고, `UfsStorageDevice`에 직렬 비동기 큐(`persistChain`), `pendingWrites`, `persistenceState`, `persistenceError`, `STORAGE_REG.STATUS` bit 4(`STATUS_PERSISTENCE_ERROR`), `flushPersistence()`, `setOnPersistenceUpdate()`를 추가해 CPU 비블로킹을 유지하면서 스냅샷에 오류를 즉시 반영한다.
+- **검증 현황**: `npm test` **28/28 통과**, `tsc --noEmit` 0 에러, `compile_applet` 성공, `playwright-cli` 리로드 실측(`boot#1` → `boot#2`, 콘솔 에러 0건).
+

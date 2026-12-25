@@ -96,7 +96,11 @@ import {
   isValidIccidLuhn,
   validateEsimNvramProfile,
 } from './esim';
-import { BoardHydrationController, StoragePersistenceAdapter } from './hydration';
+import {
+  BoardHydrationController,
+  StoragePersistenceAdapter,
+  shouldHydrateForCommand,
+} from './hydration';
 
 test('SystemBus routes RAM and all core MMIO peripherals cleanly', () => {
   const board = new SnowBoardM1();
@@ -179,11 +183,13 @@ test('System Timer counts down monotonically and raises GIC IRQ 1', () => {
   assert.equal(board.bus.read32(TIMER_BASE + TIMER_REG.INT_STATUS), 0);
 });
 
-test('UFS Block Storage performs 512B DMA sector write/read and persists across hard reset', () => {
+test('UFS Block Storage performs 512B DMA sector write/read and persists across hard reset', async () => {
   const persisted = new Map<number, Uint8Array>();
   const board = new SnowBoardM1({
     persistentStorage: true,
-    onStorageSectorWrite: (lba, data) => persisted.set(lba, data),
+    onStorageSectorWrite: (lba, data) => {
+      persisted.set(lba, data);
+    },
   });
   board.powerOn();
 
@@ -196,6 +202,7 @@ test('UFS Block Storage performs 512B DMA sector write/read and persists across 
   board.bus.write32(STORAGE_BASE + STORAGE_REG.LBA, 7);
   board.bus.write32(STORAGE_BASE + STORAGE_REG.DMA_ADDR, UFS_DMA_TX_ADDR);
   board.bus.write32(STORAGE_BASE + STORAGE_REG.CMD, STORAGE_CMD.WRITE);
+  await board.storage.flushPersistence();
   assert.equal(persisted.has(7), true);
   assert.equal(board.bus.read32(STORAGE_BASE + STORAGE_REG.INT_STATUS), 1);
   board.bus.write32(STORAGE_BASE + STORAGE_REG.INT_CLEAR, 1);
@@ -1825,3 +1832,127 @@ test('Baseband decouples SIM readiness from virtual cell state (NO_SERVICE/SEARC
   assert.match(board.baseband.executeAtCommand('AT+CSQ'), /\+CSQ: 99,99/);
   assert.equal(board.baseband.getState().simulatedNetwork, true);
 });
+
+test('PROBE READ is gated behind hydration and observes restored eSIM/UFS state', async () => {
+  assert.equal(shouldHydrateForCommand({ type: 'PROBE' }), true);
+  assert.equal(shouldHydrateForCommand({ type: 'POWER_ON' }), true);
+  assert.equal(shouldHydrateForCommand({ type: 'STEP' }), true);
+  assert.equal(shouldHydrateForCommand({ type: 'HARD_RESET' }), true);
+  assert.equal(shouldHydrateForCommand({ type: 'REQUEST_SNAPSHOT' }), false);
+
+  const helperEsim = new EsimSecureElement();
+  const seeded = helperEsim.provisionWithCode('LPA:1$smdp.becomm.kr$PROBE-READ').profile!;
+  const seededSector = new Uint8Array(STORAGE_SECTOR_SIZE);
+  new DataView(seededSector.buffer).setUint32(0, 0x1234_abcd, true);
+
+  let release!: () => void;
+  const gate = new Promise<void>((res) => {
+    release = res;
+  });
+
+  const delayedStore: StoragePersistenceAdapter = {
+    async loadAllSectors() {
+      await gate;
+      return { available: true, sectors: [{ lba: 2, data: seededSector }] };
+    },
+    async putSector() {},
+    async loadEsimProfile() {
+      await gate;
+      return { available: true, status: 'ok', profile: seeded, rawRecord: seeded, reason: null };
+    },
+    async saveEsimProfile() {},
+    async clearEsimProfile() {},
+  };
+
+  const board = new SnowBoardM1();
+  const controller = new BoardHydrationController(delayedStore);
+  const hydrationTask = controller.ensureHydrated(board);
+
+  let probeCompleted = false;
+  const probeReadPromise = controller.enqueue(
+    board,
+    shouldHydrateForCommand({ type: 'PROBE' }),
+    () => {
+      probeCompleted = true;
+      return board.probeBus('READ', ESIM_BASE + ESIM_REG.PROFILE_STATE);
+    },
+  );
+
+  // Flush microtasks to prove PROBE READ did NOT run before hydration settled
+  await Promise.resolve();
+  assert.equal(probeCompleted, false);
+
+  release();
+  await hydrationTask;
+  const res = await probeReadPromise;
+  assert.equal(probeCompleted, true);
+  assert.equal(res.faulted, false);
+  assert.equal(res.value, ESIM_PROFILE_STATE.READY);
+  assert.equal(new DataView(board.storage.readSectorDirect(2).buffer).getUint32(0, true), 0x1234_abcd);
+});
+
+test('UFS persistence failures stay non-blocking while surfacing degraded state over snapshot and MMIO STATUS', async () => {
+  let failNext = true;
+  const recordedStates: string[] = [];
+  const ops: string[] = [];
+
+  const board = new SnowBoardM1();
+  board.storage.setOnPersistenceUpdate((st) => {
+    recordedStates.push(st.persistenceState);
+  });
+
+  const controller = new BoardHydrationController({
+    async loadAllSectors() {
+      return { available: true, sectors: [] };
+    },
+    async putSector(lba) {
+      ops.push(`put:${lba}`);
+      if (failNext) {
+        failNext = false;
+        throw new Error('indexeddb quota full');
+      }
+    },
+    async loadEsimProfile() {
+      return { available: true, status: 'empty', profile: null, rawRecord: null, reason: null };
+    },
+    async saveEsimProfile() {},
+    async clearEsimProfile() {},
+  });
+
+  await controller.ensureHydrated(board);
+
+  // Write LBA 4 via MMIO DMA -> in-memory disk succeeds immediately without throwing
+  board.bus.write32(UFS_DMA_TX_ADDR, 0xcafe_babe);
+  board.bus.write32(STORAGE_BASE + STORAGE_REG.LBA, 4);
+  board.bus.write32(STORAGE_BASE + STORAGE_REG.DMA_ADDR, UFS_DMA_TX_ADDR);
+  board.bus.write32(STORAGE_BASE + STORAGE_REG.CMD, STORAGE_CMD.WRITE);
+  assert.equal(new DataView(board.storage.readSectorDirect(4).buffer).getUint32(0, true), 0xcafe_babe);
+
+  await board.storage.flushPersistence();
+
+  const failedSnap = board.getSnapshot(10).storage;
+  assert.equal(failedSnap.persistenceState, 'error');
+  assert.equal(failedSnap.pendingWrites, 0);
+  assert.match(failedSnap.persistenceError ?? '', /write LBA 4 failed: indexeddb quota full/);
+  assert.ok((board.bus.read32(STORAGE_BASE + STORAGE_REG.STATUS) & (1 << 4)) !== 0);
+  assert.ok(recordedStates.includes('pending'));
+  assert.ok(recordedStates.includes('error'));
+
+  // Resetting controller registers preserves active persistence error diagnostic
+  board.storage.reset();
+  assert.equal(board.storage.getState().persistenceState, 'error');
+
+  // Subsequent successful write commits cleanly and clears error state
+  const sector5 = new Uint8Array(STORAGE_SECTOR_SIZE);
+  new DataView(sector5.buffer).setUint32(0, 0xdead_beef, true);
+  assert.equal(board.storage.writeSectorDirect(5, sector5), true);
+  await board.storage.flushPersistence();
+
+  const okSnap = board.getSnapshot(10).storage;
+  assert.equal(okSnap.persistenceState, 'committed');
+  assert.equal(okSnap.persistenceError, null);
+  assert.equal(okSnap.pendingWrites, 0);
+  assert.equal(board.bus.read32(STORAGE_BASE + STORAGE_REG.STATUS) & (1 << 4), 0);
+  assert.deepEqual(ops, ['put:4', 'put:5']);
+});
+

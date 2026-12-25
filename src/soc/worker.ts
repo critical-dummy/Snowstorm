@@ -8,7 +8,7 @@
 
 import { BoardSnapshot, ProbeResult, SnowBoardM1 } from './board';
 import { DisplayState } from './display';
-import { BoardHydrationController } from './hydration';
+import { BoardHydrationController, shouldHydrateForCommand } from './hydration';
 import { UfsIndexedDbStore } from './indexedDbStorage';
 import { RAM_SIZE } from './memoryMap';
 import { TouchEventState } from './touch';
@@ -118,6 +118,9 @@ function ensureBoard(sharedRam?: SharedArrayBuffer): {
   createdBoard.esim.setOnPersistenceUpdate(() => {
     emitSnapshot(true);
   });
+  createdBoard.storage.setOnPersistenceUpdate(() => {
+    emitSnapshot(true);
+  });
 
   board = createdBoard;
   hydration = createdHydration;
@@ -148,11 +151,7 @@ self.addEventListener('message', (ev: MessageEvent<WorkerCommand>) => {
   const b = ctx.board;
   const h = ctx.hydration;
 
-  const needsHydration =
-    cmd.type === 'POWER_ON' ||
-    cmd.type === 'STEP' ||
-    cmd.type === 'HARD_RESET' ||
-    (cmd.type === 'PROBE' && cmd.kind === 'WRITE');
+  const needsHydration = shouldHydrateForCommand(cmd);
 
   void h.enqueue(b, needsHydration, () => {
     switch (cmd.type) {

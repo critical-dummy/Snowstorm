@@ -115,20 +115,20 @@
 - **`/src/soc/uart.ts`**: PL011 스타일 시리얼 RX/TX FIFO 및 `IRQ 2` 연동 + `writeTxByteDirect`/`popRxByteDirect`.
 - **`/src/soc/display.ts`**: 읽기 전용 패널 기하 레지스터(`WIDTH`/`HEIGHT`/`STRIDE`) + RAM 프레임버퍼 스캔아웃 + VSync `IRQ 6`.
 - **`/src/soc/touch.ts`**: 포인터 `(X, Y, STATE)` 래치 및 `IRQ 3` 발생.
-- **`/src/soc/storage.ts`**: 512B 섹터 DMA 컨트롤러 + 영속화 훅(`IRQ 4`) + `writeSectorDirect`/`countReadSector`/`flushDirect`.
+- **`/src/soc/storage.ts`**: 512B 섹터 DMA 컨트롤러 + 비블로킹 직렬 영속 큐(`persistChain`, `persistenceState`/`persistenceError`/`pendingWrites`, `STATUS` bit4, `flushPersistence()`) + `IRQ 4` / `SPI 3`.
 - **`/src/soc/baseband.ts`**: Be:Comm 가상 Baseband 모뎀(`0x1000_6000`, TS 27.007-inspired AT 서브셋, `VirtualCellMode` 분리: `NO_SERVICE`/`SEARCHING`/`HOME`/`ROAMING`/`DENIED`, `simulatedNetwork: true`, `CORRUPT`/`UNSUPPORTED_VERSION` 오류 구분).
 - **`/src/soc/esim.ts`**: Be:Comm 가상 eSIM Secure Element(`0x1000_7000`, SGP.22-inspired 로컬 시뮬레이션, `validateEsimNvramProfile()`, `activationCode` 미저장, 직렬화 영속 큐 + `persistenceState`/`persistenceError`, 손상/미지원 버전 원본 격리 보존).
 - **`/src/soc/indexedDbStorage.ts`**: Web Worker 전용 IndexedDB(`snowboard-m1-ufs` v2) — `tx.oncomplete`/`onerror`/`onabort` 기반 트랜잭션 Promise, UFS `sectors` + eSIM `nvram` 직렬 저장/로드(`EsimLoadResult`).
-- **`/src/soc/hydration.ts`**: `BoardHydrationController` — 단일 `hydrationPromise` 중복 방지, FIFO 명령 큐, `idle`/`hydrating`/`persistent`/`volatile`/`degraded` 명시 상태 보고.
+- **`/src/soc/hydration.ts`**: `BoardHydrationController` + `shouldHydrateForCommand()` (`POWER_ON`/`STEP`/`HARD_RESET`/모든 `PROBE` 게이트) — 단일 `hydrationPromise` 중복 방지, FIFO 명령 큐, `idle`/`hydrating`/`persistent`/`volatile`/`degraded` 명시 상태 보고.
 - **`/src/soc/firmware.ts`**: 미니 어셈블러 기반 BootROM POST (GICv3/VirtIO-MMIO v2/가상 eSIM `NO_PROFILE`/격리 경고/Baseband 실시간 `AT+CPIN?` + 미구현 3칩 `Wi-Fi`/`Audio`/`Sensor Hub` 프로브) 및 Core 1 PSCI 트램폴린(`0x0000_1500`).
 - **`/src/soc/board.ts`**: Worker와 `node:test` 양쪽에서 동일하게 도는 4코어 보드 조립 클래스(`SnowBoardM1`), ARM PSCI v1.1 핸들러, 전 주변장치 GICv3/레거시 GIC 이중 발행 연결, `gic || gicv3` WFI 깨우기.
-- **`/src/soc/worker.ts`**: 메인 UI와 분리된 CPU 실행 루프, `SharedArrayBuffer` 감지, `BoardHydrationController` readiness barrier & FIFO 명령 큐.
+- **`/src/soc/worker.ts`**: 메인 UI와 분리된 CPU 실행 루프, `SharedArrayBuffer` 감지, `BoardHydrationController` readiness barrier & FIFO 명령 큐(UFS/eSIM 영속 상태 변경 즉시 스냅샷 push).
 - **`/src/soc/rtc.ts`**: 호스트 UTC 벽시계(`0x1000_4000`).
 - **`/src/soc/watchdog.ts`**: 하드웨어 감시 타이머(`0x1000_4400`, 만료 시 하드 리셋).
 - **`/src/soc/gpu2d.ts`**: 2D 하드웨어 블리터(`0x1000_4800`: `FILL_RECT`, `ALPHA_FILL_RECT`, `BLIT_COPY`).
 - **`/src/soc/battery.ts`**: 배터리 퓨얼 게이지(`0x1000_4C00`, 미연결 시 `0xFFFFFFFF`).
-- **`/src/soc/board.test.ts`**: 순수 하드웨어/예외/MMU/FPU·NEON/원자적 연산/SMP·PSCI/DTB/GICv3 8-SPI 매트릭스/EL2/VirtIO-MMIO v2/확장 ISA/하이드레이션 큐/eSIM 직렬 영속성·격리/Baseband 셀 분리 회귀 테스트(**26/26**).
-- **`/.github/workflows/ci.yml`**: Node 22 CI 워크플로(`npm ci`, `npm run lint`, `npm test`, `npm run build`).
+- **`/src/soc/board.test.ts`**: 순수 하드웨어/예외/MMU/FPU·NEON/원자적 연산/SMP·PSCI/DTB/GICv3 8-SPI 매트릭스/EL2/VirtIO-MMIO v2/확장 ISA/하이드레이션 큐·`PROBE READ`/UFS 오류 관측/eSIM 직렬 영속성·격리/Baseband 셀 분리 회귀 테스트(**28/28**).
+- **`package-lock.json` / `.github/workflows/ci.yml`**: `esbuild ^0.28.0` 정렬 락파일 + Node 22 CI 워크플로(`npm ci`, `npm run lint`, `npm test`, `npm run build`).
 - **`/src/hooks/useSnowBoard.ts`**: Worker 생명주기, 명령 전송(`TOUCH_EVENT`, `UART_RX` 등), 스냅샷 관리.
 - **`/src/components/Win10Icons.tsx`**: MIT 라이선스 Microsoft Windows 10 **Fluent UI MDL2** 공식 시스템 아이콘(`@iconify-json/fluent-mdl2`, `2048×2048` 원본 기하)을 `@iconify/react`로 오프라인 렌더링하는 아이콘 모음.
 - **`/src/components/DisplayFramebuffer.tsx`**: 0px 직각 `9:16` 캔버스 렌더링 + 좌표 정규화 포인터 이벤트 전달.

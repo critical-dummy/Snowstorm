@@ -24,6 +24,8 @@ export const STORAGE_ERR = {
   INVALID_CMD: 3,
 } as const;
 
+export type StoragePersistenceState = 'volatile' | 'idle' | 'pending' | 'committed' | 'error';
+
 export interface StorageState {
   enabled: boolean;
   irqEnabled: boolean;
@@ -36,6 +38,9 @@ export interface StorageState {
   readSectors: number;
   writeSectors: number;
   persistentBacking: boolean;
+  persistenceState: StoragePersistenceState;
+  persistenceError: string | null;
+  pendingWrites: number;
 }
 
 const CTRL_ENABLE = 1 << 0;
@@ -44,6 +49,7 @@ const CTRL_IRQ_ENABLE = 1 << 1;
 const STATUS_READY = 1 << 0;
 const STATUS_ERROR = 1 << 2;
 const STATUS_PERSISTENT = 1 << 3;
+const STATUS_PERSISTENCE_ERROR = 1 << 4;
 
 export class UfsStorageDevice {
   private readonly diskBytes: Uint8Array;
@@ -57,29 +63,77 @@ export class UfsStorageDevice {
   private readSectors = 0;
   private writeSectors = 0;
   private persistentBacking = false;
-  private onSectorWrite?: (lba: number, data: Uint8Array) => void;
-  private onFlush?: () => void;
+  private persistenceState: StoragePersistenceState = 'volatile';
+  private persistenceError: string | null = null;
+  private pendingWrites = 0;
+  private persistOpSeq = 0;
+  private persistChain: Promise<void> = Promise.resolve();
+  private onSectorWrite?: (lba: number, data: Uint8Array) => void | Promise<void>;
+  private onFlush?: () => void | Promise<void>;
   private onIrqChange?: (asserted: boolean) => void;
+  private onPersistenceUpdate?: (state: StorageState) => void;
 
   constructor(
     gic: GicDevice,
     options?: {
       persistentBacking?: boolean;
-      onSectorWrite?: (lba: number, data: Uint8Array) => void;
-      onFlush?: () => void;
+      onSectorWrite?: (lba: number, data: Uint8Array) => void | Promise<void>;
+      onFlush?: () => void | Promise<void>;
       onIrqChange?: (asserted: boolean) => void;
+      onPersistenceUpdate?: (state: StorageState) => void;
     },
   ) {
     this.gic = gic;
     this.diskBytes = new Uint8Array(STORAGE_SECTOR_SIZE * STORAGE_SECTOR_COUNT);
     this.persistentBacking = Boolean(options?.persistentBacking);
+    this.persistenceState = this.persistentBacking ? 'idle' : 'volatile';
     this.onSectorWrite = options?.onSectorWrite;
     this.onFlush = options?.onFlush;
     this.onIrqChange = options?.onIrqChange;
+    this.onPersistenceUpdate = options?.onPersistenceUpdate;
   }
 
   public setOnIrqChange(cb: (asserted: boolean) => void): void {
     this.onIrqChange = cb;
+  }
+
+  public setOnPersistenceUpdate(cb: (state: StorageState) => void): void {
+    this.onPersistenceUpdate = cb;
+  }
+
+  /** Awaits all queued non-blocking sector write/flush persistence operations. */
+  public flushPersistence(): Promise<void> {
+    return this.persistChain;
+  }
+
+  private enqueuePersistence(opName: string, fn: () => void | Promise<void>): void {
+    if (!this.persistentBacking) {
+      this.persistenceState = 'volatile';
+      return;
+    }
+    const seq = ++this.persistOpSeq;
+    this.pendingWrites += 1;
+    this.persistenceState = 'pending';
+    this.persistenceError = null;
+    this.onPersistenceUpdate?.(this.getState());
+
+    this.persistChain = this.persistChain
+      .then(() => Promise.resolve().then(fn))
+      .then(() => {
+        this.pendingWrites = Math.max(0, this.pendingWrites - 1);
+        if (seq === this.persistOpSeq && this.pendingWrites === 0) {
+          this.persistenceState = 'committed';
+          this.persistenceError = null;
+        }
+        this.onPersistenceUpdate?.(this.getState());
+      })
+      .catch((err: unknown) => {
+        this.pendingWrites = Math.max(0, this.pendingWrites - 1);
+        const msg = err instanceof Error ? err.message : String(err);
+        this.persistenceState = 'error';
+        this.persistenceError = `${opName} failed: ${msg}`;
+        this.onPersistenceUpdate?.(this.getState());
+      });
   }
 
   private syncIrqLine(): void {
@@ -97,12 +151,18 @@ export class UfsStorageDevice {
 
   public setPersistenceHooks(options: {
     persistentBacking: boolean;
-    onSectorWrite?: (lba: number, data: Uint8Array) => void;
-    onFlush?: () => void;
+    onSectorWrite?: (lba: number, data: Uint8Array) => void | Promise<void>;
+    onFlush?: () => void | Promise<void>;
   }): void {
     this.persistentBacking = options.persistentBacking;
     this.onSectorWrite = options.onSectorWrite;
     this.onFlush = options.onFlush;
+    if (!this.persistentBacking) {
+      this.persistenceState = 'volatile';
+    } else if (this.persistenceState === 'volatile') {
+      this.persistenceState = 'idle';
+    }
+    this.onPersistenceUpdate?.(this.getState());
   }
 
   /** Hydrates a single sector from persistent storage (IndexedDB) into the disk image. */
@@ -126,7 +186,9 @@ export class UfsStorageDevice {
     const copy = data.slice();
     this.diskBytes.set(copy, lba * STORAGE_SECTOR_SIZE);
     this.writeSectors += 1;
-    this.onSectorWrite?.(lba, copy);
+    if (this.onSectorWrite) {
+      this.enqueuePersistence(`write LBA ${lba}`, () => this.onSectorWrite!(lba, copy));
+    }
     return true;
   }
 
@@ -135,10 +197,12 @@ export class UfsStorageDevice {
   }
 
   public flushDirect(): void {
-    this.onFlush?.();
+    if (this.onFlush) {
+      this.enqueuePersistence('flush', () => this.onFlush!());
+    }
   }
 
-  /** Resets controller registers while preserving non-volatile sector contents. */
+  /** Resets controller registers while preserving non-volatile sector contents and persistence diagnostics. */
   public reset(): void {
     this.ctrl = CTRL_ENABLE | CTRL_IRQ_ENABLE;
     this.lba = 0;
@@ -165,6 +229,9 @@ export class UfsStorageDevice {
       readSectors: this.readSectors,
       writeSectors: this.writeSectors,
       persistentBacking: this.persistentBacking,
+      persistenceState: this.persistenceState,
+      persistenceError: this.persistenceError,
+      pendingWrites: this.pendingWrites,
     };
   }
 
@@ -176,6 +243,7 @@ export class UfsStorageDevice {
         let st = STATUS_READY;
         if (this.lastError !== STORAGE_ERR.NONE) st |= STATUS_ERROR;
         if (this.persistentBacking) st |= STATUS_PERSISTENT;
+        if (this.persistenceState === 'error') st |= STATUS_PERSISTENCE_ERROR;
         return st;
       }
       case STORAGE_REG.SECTOR_SIZE:
@@ -260,11 +328,18 @@ export class UfsStorageDevice {
         const sectorCopy = ramBytes.slice(this.dmaAddr, this.dmaAddr + STORAGE_SECTOR_SIZE);
         this.diskBytes.set(sectorCopy, diskOff);
         this.writeSectors += 1;
-        this.onSectorWrite?.(this.lba, sectorCopy);
+        if (this.onSectorWrite) {
+          const targetLba = this.lba;
+          this.enqueuePersistence(`write LBA ${targetLba}`, () =>
+            this.onSectorWrite!(targetLba, sectorCopy),
+          );
+        }
         break;
       }
       case STORAGE_CMD.FLUSH:
-        this.onFlush?.();
+        if (this.onFlush) {
+          this.enqueuePersistence('flush', () => this.onFlush!());
+        }
         break;
       case STORAGE_CMD.IDENTIFY:
         break;

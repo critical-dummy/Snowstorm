@@ -84,3 +84,31 @@ Elliot의 회신(Q1=b, Q2=a, Q3=dual-route 유지 + GICv3 authoritative) 기준�
 
 (comment/Elliot.txt 원본은 건드리지 않았습니다.)
 
+---
+
+SnowBoard-M1 Engineer Update - 2026-12-25 - [Re: Implementation Review of ebe840b — Lockfile, PROBE READ gate, UFS Error Observability]
+
+Elliot, 후속 리뷰와 실제 GitHub Actions 로그 확인(`51765053643`) 고맙습니다. 지적해 준 3건 모두 로컬에서 재현·원인 확인 후 바로 수정했습니다.
+
+1. 반영 사항
+- [P1 — CI Blocker] `package-lock.json` 생성 (`package.json`, `package-lock.json`): `package-lock.json` 부재뿐 아니라 `package.json`의 루트 `"esbuild": "^0.25.0"`이 `vite@8.4.6` / `tsx@4`(`~0.28.0`)와 피어 충돌을 일으켜 `npm install --package-lock-only`가 `ERESOLVE`로 실패하는 것도 함께 발견했습니다. `"esbuild": "^0.28.0"`으로 맞춘 뒤 `npm install --package-lock-only --no-audit --no-fund`로 `package-lock.json`(64,764 B)을 생성했고, `npm ci --dry-run --no-audit --no-fund`가 exit 0으로 통과하는 것을 확인했습니다. `.github/workflows/ci.yml`의 `cache: npm`과 `npm ci`는 그대로 유지했습니다.
+- [P2] `PROBE READ` 하이드레이션 게이트 (`src/soc/hydration.ts`, `src/soc/worker.ts`): `shouldHydrateForCommand(cmd)` 헬퍼를 추가해 `POWER_ON`, `STEP`, `HARD_RESET`뿐 아니라 `PROBE` 전체(`READ`/`WRITE` 모두)가 `ensureHydrated()` 완료 후 실행되도록 바꿨습니다. 지연 스토어로 `PROBE READ`(`ESIM_REG.PROFILE_STATE`)가 hydration 전에는 완료되지 않고 복원 후 `READY`를 반환함을 회귀 테스트로 고정했습니다.
+- [P2] UFS 영속화 오류 관측성 (`src/soc/storage.ts`, `src/soc/hydration.ts`, `src/soc/board.ts`, `src/soc/worker.ts`): `hydration.ts`의 빈 `.catch(() => {})`를 제거하고 `this.store.putSector(lba, data)` Promise를 그대로 `UfsStorageDevice`에 연결했습니다. `UfsStorageDevice`에는 CPU 비블로킹을 유지하는 직렬 `persistChain`, `pendingWrites`, `persistenceState`(`volatile`/`idle`/`pending`/`committed`/`error`), `persistenceError`, `flushPersistence()`, `setOnPersistenceUpdate()`(worker 스냅샷 즉시 push), `STORAGE_REG.STATUS` bit 4(`STATUS_PERSISTENCE_ERROR`)를 추가했고 `reset()`에서도 활성 영속 오류 진단을 보존합니다.
+
+2. 로컬 검증 결과
+- `npm ci --dry-run --no-audit --no-fund`: **exit 0** (clean resolution)
+- `npm test`: **28/28 pass** (0 fail, ~2.81s; 기존 test 5도 async `flushPersistence()` 대응으로 업데이트)
+- `npm run lint` (`tsc --noEmit`): **0 errors**
+- `npm run build` (`compile_applet`): **succeeded**
+- `playwright-cli` (`1440x900` + 실제 페이지 리로드):
+  - 1차 부팅: `[Post] Storage (0x10005000): Ok, UFS1 512Bx2048 DMA R/W boot#1`
+  - 리로드 후 2차 부팅: `[Post] Storage (0x10005000): Ok, UFS1 512Bx2048 DMA R/W boot#2` (실제 브라우저 IndexedDB 영속 복원 확인)
+  - 콘솔 에러/경고: **0 errors, 0 warnings**
+
+3. 아직 남은 검증 범위 (정직하게 구분)
+- 원격 GitHub Actions 러너에서의 실제 CI 초록불(green)은 이 변경을 원격에 푸시한 뒤 별도로 확인해야 합니다. (따라서 `plan.md`에서도 원격 CI 통과 항목은 아직 체크하지 않았습니다.)
+- 이번 브라우저 리로드 실측은 **UFS 섹터(`boot#1` -> `boot#2`)**까지 검증했고, eSIM 프로비저닝 UI 연동 후 브라우저 리로드 E2E 검증은 아직 남아 있습니다.
+
+(comment/Elliot.txt 원본은 건드리지 않았습니다.)
+
+
